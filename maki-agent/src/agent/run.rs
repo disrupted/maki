@@ -52,6 +52,7 @@ const MAX_OVERFLOW_RECOVERIES: u32 = 1;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
 /// Kept thinking reads as a finished turn, so "continue where you left off" gets an empty reply.
 const CUT_OFF_PROMPT: &str = "Your previous response hit the output limit before you replied. Continue the task and give your answer.";
+const CUT_OFF_TEXT_PROMPT: &str = "Your previous response was cut off by the output limit. Please continue your response from where it was cut off.";
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
@@ -813,17 +814,26 @@ impl<'h> Agent<'h> {
         } else {
             let cut_off = stop_reason == Some(StopReason::MaxTokens)
                 && self.num_turns <= self.config.max_continuation_turns;
-            if response.message.first_text_content().is_some() {
+            let answered = response.message.first_text_content().is_some();
+            if answered {
                 self.history.push(response.message);
             } else if self.recover_stalled_turn(response.message.content, cut_off)? {
                 return Ok(TurnOutcome::Continue);
             }
 
+            // Claude 4.6+ rejects a trailing assistant turn, so the cut-off
+            // answer cannot be continued in place.
             if cut_off {
                 warn!(
                     self.num_turns,
-                    "response truncated (max_tokens), re-prompting"
+                    answered, "response truncated (max_tokens), re-prompting"
                 );
+                let prompt = if answered {
+                    CUT_OFF_TEXT_PROMPT
+                } else {
+                    CUT_OFF_PROMPT
+                };
+                self.history.push(Message::synthetic(prompt.into()));
                 return Ok(TurnOutcome::Continue);
             }
         }
@@ -1130,36 +1140,29 @@ impl<'h> Agent<'h> {
     }
 
     /// The turn came back without text, so [`Message::empty_marker`] takes its
-    /// place in history. Returns true when the model was asked to go on. A
-    /// cut-off turn always is, by a user message, since the marker leaves no
-    /// answer to continue in place.
+    /// place in history. Returns true when the model was nudged to try again.
+    /// A cut-off turn is left to the caller's continuation.
     fn recover_stalled_turn(
         &mut self,
         content: Vec<ContentBlock>,
         cut_off: bool,
     ) -> Result<bool, AgentError> {
         let nudges = self.history.recent_nudges();
-        let nudge = !self.moved_last_round
+        let nudge = !cut_off
+            && !self.moved_last_round
             && nudges < MAX_NUDGES
             && self.history.has_recent_tool_results(RECENT_TOOL_WINDOW);
         self.history.push(Message::empty_marker(content));
-        let prompt = if cut_off {
-            warn!(
-                self.num_turns,
-                "response without text truncated (max_tokens), re-prompting"
-            );
-            CUT_OFF_PROMPT
-        } else if nudge {
-            warn!(
-                nudges = nudges + 1,
-                "empty response after tool calls, nudging model to continue"
-            );
-            self.event_tx.send(AgentEvent::Nudge)?;
-            NUDGE_PROMPT
-        } else {
+        if !nudge {
             return Ok(false);
-        };
-        self.history.push(Message::synthetic(prompt.into()));
+        }
+
+        warn!(
+            nudges = nudges + 1,
+            "empty response after tool calls, nudging model to continue"
+        );
+        self.event_tx.send(AgentEvent::Nudge)?;
+        self.history.push(Message::synthetic(NUDGE_PROMPT.into()));
         Ok(true)
     }
 
@@ -2711,12 +2714,17 @@ mod tests {
         );
     }
 
-    /// Continuing in place would extend the marker, so the request after a
-    /// cut-off turn without text ends on a user message.
+    /// Claude 4.6+ rejects a prefilled assistant turn, so the request after a
+    /// cut-off turn ends on a user message.
+    #[test_case(text_response, CUT_OFF_TEXT_PROMPT ; "with_text")]
+    #[test_case(stalled_response, CUT_OFF_PROMPT ; "without_text")]
     #[tokio::test]
-    async fn cut_off_stalled_turn_continues_with_a_user_message() {
+    async fn cut_off_turn_continues_with_a_user_message(
+        respond: fn(StopReason) -> StreamResponse,
+        prompt: &str,
+    ) {
         let provider = MockProvider::new(vec![
-            stalled_response(StopReason::MaxTokens),
+            respond(StopReason::MaxTokens),
             text_response(StopReason::EndTurn),
         ]);
         let requests = Arc::clone(&provider.requests);
@@ -2730,7 +2738,7 @@ mod tests {
         let last: Message =
             serde_json::from_value(requests[1].messages.last().unwrap().clone()).unwrap();
         assert!(matches!(last.role, Role::User));
-        assert_eq!(last.first_text_content(), Some(CUT_OFF_PROMPT));
+        assert_eq!(last.first_text_content(), Some(prompt));
     }
 
     /// `--max-budget-usd`: the turn that crosses the cap finishes, and the
