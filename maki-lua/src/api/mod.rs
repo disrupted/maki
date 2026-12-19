@@ -25,6 +25,7 @@ pub(crate) mod task;
 pub(crate) mod text;
 pub(crate) mod tool;
 pub(crate) mod top;
+pub(crate) mod transcript;
 pub(crate) mod treesitter;
 pub(crate) mod ui;
 pub(crate) mod util;
@@ -84,6 +85,13 @@ pub(crate) fn create_maki_global(
         permissions.is_allowed(Permission::SessionRead),
     )?;
     action::add_action_methods(&api, lua, Arc::clone(&plugin), reach.clone())?;
+    transcript::add_transcript_methods(
+        &api,
+        lua,
+        Arc::clone(&plugin),
+        reach.clone(),
+        owner.authority,
+    )?;
     slot::add_slot_methods(&api, lua, Arc::clone(&plugin), permissions.clone())?;
     maki.set("api", api)?;
     maki.set("env", env::create_env_table(lua, permissions)?)?;

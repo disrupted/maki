@@ -30,6 +30,11 @@ pub use api::pack::{Declared, PackOp};
 pub use api::provider::fetch_provider_usage;
 pub use api::session::SessionSnapshotFn;
 pub use api::tool::{INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, PERMISSION_SHAPE_ERR};
+pub use api::transcript::{
+    LAYOUT_DEADLINE, RowKind, TranscriptCtx, TranscriptGroup, TranscriptItem,
+    TranscriptLayoutReply, TranscriptRow, TranscriptViewInfo, TranscriptViewReader,
+    TranscriptViewSnapshot,
+};
 pub use api::ui::marks::{
     Decoration, InputRule, InputRulesReader, Mark, PatternRule, Reveal, VirtTextPos,
 };
@@ -93,7 +98,7 @@ pub mod test_support {
     use crate::runtime::{LoadChunk, LoadContext, Request};
     use crate::{
         EventHandle, KeybindTicket, KeymapReader, PluginError, PluginHost, PluginPermissions,
-        SessionEndReason,
+        RowKind, SessionEndReason, TranscriptCtx, TranscriptLayoutReply, TranscriptRow,
     };
     use maki_agent::SharedBuf;
     use maki_providers::plugin::DeclAuthority;
@@ -221,6 +226,7 @@ pub mod test_support {
                     fallback: Some(fb), ..
                 } => ("click_fallback", fb.item.clicks),
                 Request::RestoreToolAsync { item, .. } => ("restore", item.clicks),
+                Request::LayoutTranscript { .. } => ("layout", Vec::new()),
                 _ => ("other", Vec::new()),
             })
         }
@@ -256,6 +262,16 @@ pub mod test_support {
             while let Ok(req) = self.0.lock().unwrap().try_recv() {
                 if let Request::RunKeybindCallback { ticket } = req {
                     return Some(ticket);
+                }
+            }
+            None
+        }
+
+        /// Next layout request as `(ctx.start, row count)`, skipping others.
+        pub fn try_recv_layout(&self) -> Option<(usize, usize)> {
+            while let Ok(req) = self.0.lock().unwrap().try_recv() {
+                if let Request::LayoutTranscript { ctx, rows, .. } = req {
+                    return Some((ctx.start, rows.len()));
                 }
             }
             None
@@ -310,6 +326,33 @@ pub mod test_support {
             EventHandle::probed_for_test(tx),
             RequestProbe(Mutex::new(rx)),
         )
+    }
+
+    /// Runs one layout through a real host and waits for its reply.
+    pub fn layout(
+        host: &PluginHost,
+        view: &str,
+        start: usize,
+        count: usize,
+    ) -> Option<TranscriptLayoutReply> {
+        let rows: Vec<TranscriptRow> = (start..start + count)
+            .map(|index| TranscriptRow {
+                index,
+                kind: RowKind::Assistant,
+                ..Default::default()
+            })
+            .collect();
+        let ctx = TranscriptCtx {
+            view: Arc::from(view),
+            start,
+            width: 80,
+            reason: "load",
+            ..Default::default()
+        };
+        let rx = host
+            .event_handle()
+            .request_transcript_layout(ctx, Arc::new(rows));
+        wait_reply(rx, Duration::from_secs(10))
     }
 
     /// [`probed_event_handle`] for a host with a plugin layering the plan
