@@ -25,6 +25,9 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
+use crate::api::transcript::{
+    TranscriptCtx, TranscriptLayoutReply, TranscriptRow, TranscriptViewReader,
+};
 use crate::api::ui::marks::InputRulesReader;
 use crate::api::util::command::{
     HintReader, LuaCommandReader, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
@@ -1047,6 +1050,21 @@ impl PluginHost {
         self.inner.command_reader.clone()
     }
 
+    pub fn transcript_view_reader(&self) -> TranscriptViewReader {
+        self.inner.transcript_view_reader.clone()
+    }
+
+    /// Runs one transcript layout through this host's request loop.
+    #[doc(hidden)]
+    pub fn layout_for_test(
+        &self,
+        view: String,
+        start: usize,
+        count: usize,
+    ) -> Option<TranscriptLayoutReply> {
+        crate::test_support::layout(self, &view, start, count)
+    }
+
     pub fn keymap_reader(&self) -> KeymapReader {
         self.inner.keymap_reader.clone()
     }
@@ -1235,6 +1253,21 @@ impl EventHandle {
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: maki_agent::EventSender) {
         let _ = self.tx.send(Request::RestoreToolAsync { item, event_tx });
+    }
+
+    /// Asks the Lua thread for one transcript layout. The receiver answers
+    /// with the validated items, the decline, or why the view could not
+    /// produce a layout.
+    pub fn request_transcript_layout(
+        &self,
+        ctx: TranscriptCtx,
+        rows: Arc<Vec<TranscriptRow>>,
+    ) -> oneshot::Receiver<TranscriptLayoutReply> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self
+            .prio_tx
+            .send(Request::LayoutTranscript { ctx, rows, reply });
+        rx
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
