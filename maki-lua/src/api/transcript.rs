@@ -284,8 +284,9 @@ fn view_prefix(plugin: &str, authority: DeclAuthority) -> Option<&str> {
 /// The name is namespaced after your plugin, like `register_action`:
 /// `register_transcript_view({ name = "quiet", ... })` in `init.lua` becomes
 /// `"user.quiet"`, in a package `acme` it becomes `"acme.quiet"`, and a
-/// built-in plugin registers under `"maki."`. The return value is the full
-/// name the host uses to select the view.
+/// built-in plugin registers under `"maki."`. Set `ui.transcript_view` to
+/// the returned full name to select it. An empty value or `none` shows every
+/// row.
 ///
 /// `layout(rows, ctx)` runs without async I/O and must return within the
 /// deadline. The host waits 500ms for the call and fails it when the deadline
@@ -327,7 +328,7 @@ fn view_prefix(plugin: &str, authority: DeclAuthority) -> Option<&str> {
 /// still works from the structural fields.
 ///
 /// @param opts table `{ name = "quiet", layout = fn, incremental = false }`.
-/// @return (string) The full name the host uses to select the view, like `"user.quiet"`.
+/// @return (string) The full name to set in `ui.transcript_view`, like `"user.quiet"`.
 /// @example
 /// -- One summary for each run of thinking and tool rows.
 /// maki.api.register_transcript_view({
