@@ -515,6 +515,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 exit_on_done: cli.exit_on_done,
                 background_wait: cli.background_wait(),
                 lua_command_reader: stack.plugin_host.command_reader(),
+                transcript_view_reader: stack.plugin_host.transcript_view_reader(),
                 keymap_reader: stack.plugin_host.keymap_reader(),
                 hint_reader: stack.plugin_host.hint_reader(),
                 input_rules_reader: stack.plugin_host.input_rules_reader(),

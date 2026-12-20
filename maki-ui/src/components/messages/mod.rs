@@ -4,12 +4,14 @@ mod segment;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod view;
 
 pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
 use self::scroll::Layout;
 use self::segment::{Segment, SegmentCache, body_width};
+use self::view::{PendingView, ViewState};
 
 use super::tool_display::{
     MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_annotation, append_right_info,
@@ -45,7 +47,10 @@ use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use maki_lua::{ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView};
+use maki_lua::{
+    ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, TranscriptCtx, TranscriptItem,
+    TranscriptLayoutReply, WARM_TOOL_CAP, WinView,
+};
 use maki_storage::id::{MakiId, SessionRef};
 
 use ratatui::Frame;
@@ -64,6 +69,25 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
+const VIEW_LOAD: &str = "load";
+const VIEW_APPEND: &str = "append";
+const VIEW_UPDATE: &str = "update";
+const VIEW_RESIZE: &str = "resize";
+const VIEW_TOGGLE: &str = "toggle";
+const VIEW_SELECT: &str = "select";
+/// A view that keeps failing is dropped for the session, so a plugin bug
+/// cannot cost a layout call per frame.
+pub(crate) const MAX_VIEW_FAILURES: u32 = 3;
+pub(crate) const MISSING_VIEW_PROBLEM: &str = "not registered";
+pub(crate) const VIEW_PROBLEM_FORMAT: &str = "transcript view '{view}': {problem}";
+pub(crate) const HOST_GONE_PROBLEM: &str = "the Lua host is gone";
+
+enum ViewFailure {
+    Missing,
+    HostGone,
+    Reported(String),
+}
+
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
@@ -92,6 +116,13 @@ pub struct MessagesPanel {
     viewport_height: u16,
     viewport_width: u16,
     cache: SegmentCache,
+    /// The active transcript view, by full name. `None` renders every row.
+    view: Option<Arc<str>>,
+    view_state: ViewState,
+    /// Set when a view could not lay out, for the app to flash once.
+    view_problem: Option<String>,
+    view_problem_reported: bool,
+    expanded_groups: HashSet<usize>,
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
     inline_images: bool,
@@ -162,6 +193,14 @@ impl MessagesPanel {
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
             cache: SegmentCache::new(),
+            view: None,
+            view_state: ViewState {
+                force_full: true,
+                ..ViewState::default()
+            },
+            view_problem: None,
+            view_problem_reported: false,
+            expanded_groups: HashSet::new(),
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
             inline_images: ui_config.inline_images,
@@ -191,6 +230,71 @@ impl MessagesPanel {
 
     pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
         self.restore_event_tx = event_tx;
+    }
+
+    /// Selects the transcript view by full name, or `None` for every row.
+    /// A change drops the laid-out items and asks for a fresh full layout.
+    pub(crate) fn set_view(&mut self, view: Option<Arc<str>>, incremental: bool) {
+        if self.view == view && self.view_state.incremental == incremental {
+            return;
+        }
+        let had_content = !self.messages.is_empty();
+        self.view = view;
+        self.view_state.incremental = incremental;
+        self.view_state.reset();
+        self.view_state.reason = if had_content { VIEW_SELECT } else { "" };
+        self.view_problem = None;
+        self.view_problem_reported = false;
+        self.expanded_groups.clear();
+        self.cache.clear();
+    }
+
+    pub(crate) fn active_view(&self) -> Option<&Arc<str>> {
+        self.view.as_ref()
+    }
+
+    /// Re-reads the active view's published metadata after a generation change.
+    /// A missing view, a changed incremental flag, or a view that failed and
+    /// was disabled all reset the layout so the next request starts clean.
+    pub(crate) fn sync_view(&mut self, incremental: bool, registered: bool) {
+        if self.view.is_none() {
+            return;
+        }
+        if !registered || self.view_state.incremental != incremental || self.view_state.disabled {
+            self.reset_view_layout();
+            self.view_state.incremental = incremental;
+        }
+    }
+
+    /// Drops the laid-out items and asks again. Used when the published view
+    /// names changed, so an unloaded view falls back without waiting for the
+    /// next message.
+    pub(crate) fn reset_view_layout(&mut self) {
+        self.view_state.reset();
+        self.view_problem = None;
+        self.view_problem_reported = false;
+        self.expanded_groups.clear();
+        self.cache.clear();
+    }
+
+    /// The last layout failure, for the app to flash once.
+    pub(crate) fn take_view_problem(&mut self) -> Option<String> {
+        self.view_problem.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_incremental(&self) -> bool {
+        self.view_state.incremental
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_disabled(&self) -> bool {
+        self.view_state.disabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_generation(&self) -> u64 {
+        self.view_state.generation
     }
 
     pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
@@ -266,11 +370,13 @@ impl MessagesPanel {
         };
         *slot = msg;
         self.cache.clear();
+        self.clear_groups();
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
         self.cache.clear();
+        self.clear_groups();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.live_bufs.clear();
@@ -281,8 +387,18 @@ impl MessagesPanel {
         self.live_thinking_expanded = false;
     }
 
+    fn clear_groups(&mut self) {
+        self.expanded_groups.clear();
+        self.view_state.clear_layout();
+    }
+
     pub fn thinking_delta(&mut self, text: &str) {
+        let started = self.streaming_thinking.is_empty();
         self.streaming_thinking.push(text);
+        if self.view.is_some() && (started || self.view_state.live_group.is_some()) {
+            self.view_state
+                .mark_dirty(self.view_state.covered().saturating_sub(1));
+        }
     }
 
     pub fn text_delta(&mut self, text: &str) {
@@ -292,8 +408,9 @@ impl MessagesPanel {
 
     pub fn progress_update(&mut self, text: String) {
         self.flush();
-        self.messages
-            .push(DisplayMessage::new(DisplayRole::Assistant, text));
+        let mut message = DisplayMessage::new(DisplayRole::Assistant, text);
+        message.progress_update = true;
+        self.messages.push(message);
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
@@ -496,6 +613,9 @@ impl MessagesPanel {
     /// text. A message the transcript has not drawn yet needs no redraw: the
     /// next draw builds it from the message.
     fn reflow_msg_segment(&mut self, msg_index: usize) {
+        if self.view.is_some() {
+            self.view_state.mark_dirty(msg_index);
+        }
         if let Some(seg_idx) = self.cache.find_by_msg_index(msg_index) {
             self.reflow_text_segment(seg_idx, self.viewport_width);
         }
@@ -858,6 +978,9 @@ impl MessagesPanel {
     }
 
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
+        if let Some(key) = self.cache.get(segment_index).and_then(|seg| seg.group) {
+            self.expand_group(key);
+        }
         self.scroll_to(ScrollPos {
             seg: segment_index,
             row: 0,
@@ -947,6 +1070,10 @@ impl MessagesPanel {
         if !seg.images.is_empty() && pos.row >= seg.text_height(width) {
             return false;
         }
+        let group_key = seg.group;
+        if let Some(key) = group_key {
+            return self.toggle_group(key);
+        }
         let Some(tool_id) = seg.tool_id.as_deref() else {
             return self.try_toggle_cached_thinking(pos.seg, width)
                 || self.try_toggle_cached_notice(pos.seg, width);
@@ -1018,6 +1145,40 @@ impl MessagesPanel {
         true
     }
 
+    fn toggle_group(&mut self, key: usize) -> bool {
+        if self.view_state.group_at(key).is_none() {
+            return false;
+        }
+        let expanding = if self.expanded_groups.remove(&key) {
+            false
+        } else {
+            self.expanded_groups.insert(key);
+            true
+        };
+        let was_pinned = self.auto_scroll;
+        self.view_state.force_full = true;
+        self.view_state.reason = VIEW_TOGGLE;
+        self.view_state.mark_dirty(key);
+        if expanding {
+            self.view_state.live_group = None;
+            if was_pinned {
+                self.auto_scroll = false;
+            }
+        }
+        true
+    }
+
+    fn expand_group(&mut self, key: usize) {
+        if self.expanded_groups.contains(&key) || self.view_state.group_at(key).is_none() {
+            return;
+        }
+        self.expanded_groups.insert(key);
+        self.view_state.force_full = true;
+        self.view_state.reason = VIEW_TOGGLE;
+        self.view_state.mark_dirty(key);
+        self.view_state.live_group = None;
+    }
+
     fn rebuild_expanded_tool(&mut self, tool_id: &str) {
         if segment::is_instruction_segment(tool_id) {
             if let Some(parent_id) = segment::instruction_parent(tool_id)
@@ -1043,7 +1204,10 @@ impl MessagesPanel {
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        let mut dirty = self.drain_highlights()
+            | self.poll_live_bufs()
+            | self.refresh_images()
+            | self.poll_view_layout();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1055,6 +1219,7 @@ impl MessagesPanel {
             || self.accent.is_animating()
             || self.cache.segments().iter().any(Segment::reveals_animating)
             || (self.streaming_thinking.is_animating()
+                && self.live_thinking_rows_shown()
                 && thinking::reveals_text(self.thinking_lines, self.live_thinking_expanded));
         Cadence::any([
             // A running tool draws a spinner, and so may a moved row. Its
@@ -1068,6 +1233,8 @@ impl MessagesPanel {
                         .any(|seg| !seg.spinner_lines.is_empty()),
                 Cadence::SPINNER,
             ),
+            // A live thought draws the group summary's spinner.
+            Cadence::when(self.live_thought_spins(), Cadence::SPINNER),
             // A moved row's elapsed time only changes once a second, and it
             // may tick for hours.
             self.elapsed_due().map_or(Cadence::IDLE, Cadence::clock),
@@ -1130,6 +1297,10 @@ impl MessagesPanel {
         let theme_changed = self.theme_generation != theme_gen;
         let needs_reflow = self.viewport_width != width || theme_changed;
         if needs_reflow {
+            if self.viewport_width != width && self.view.is_some() {
+                self.view_state.force_full = true;
+                self.view_state.reason = VIEW_RESIZE;
+            }
             self.viewport_width = width;
             self.theme_generation = theme_gen;
         }
@@ -1163,11 +1334,16 @@ impl MessagesPanel {
             );
         }
         self.rebuild_line_cache();
-        if self.in_progress_count() > 0 || self.elapsed_due().is_some() {
+        if needs_reflow {
+            self.rebake_view_summaries();
+        }
+        self.rebuild_live_segments(width);
+        // After the live segments, so a summary that `rebuild_live_segments`
+        // just pushed gets the current spinner frame instead of frame zero.
+        if self.in_progress_count() > 0 || self.elapsed_due().is_some() || self.live_thought_spins()
+        {
             self.update_spinners();
         }
-
-        self.rebuild_live_segments(width);
 
         // The reflow window is picked from `scroll` and the bottom pin, and
         // the reflow changes the heights both are derived from: resolve
@@ -1195,7 +1371,7 @@ impl MessagesPanel {
                 break;
             }
             let highlight = self.highlight_segment == Some(i);
-            let style = if seg.tool_id.is_some() {
+            let style = if seg.tool_id.is_some() || seg.summary {
                 Some(theme::current().tool_bg)
             } else if seg.msg_index.is_some_and(|idx| {
                 self.messages
@@ -1256,7 +1432,7 @@ impl MessagesPanel {
     /// so a [`ScrollPos`] still points at the same text after the flush.
     fn rebuild_live_segments(&mut self, width: u16) {
         self.live_start = self.cache.len();
-        if !self.streaming_thinking.is_empty() {
+        if !self.streaming_thinking.is_empty() && self.live_thinking_rows_shown() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
                 self.streaming_thinking.line_count(),
@@ -1276,6 +1452,16 @@ impl MessagesPanel {
             let lines = self.streaming_text.render_lines(width).to_vec();
             self.push_live_segment(lines, false);
         }
+    }
+
+    /// A view that claims the streaming thought in its last collapsed group
+    /// keeps the host from drawing a standalone row for it.
+    fn live_thinking_rows_shown(&self) -> bool {
+        self.view_state.live_group.is_none()
+    }
+
+    fn live_thought_spins(&self) -> bool {
+        !self.streaming_thinking.is_empty() && !self.live_thinking_rows_shown()
     }
 
     fn push_live_segment(&mut self, lines: Vec<Line<'static>>, collapsed: bool) {
@@ -1358,6 +1544,16 @@ impl MessagesPanel {
             .segments()
             .iter()
             .map(|seg| {
+                if let Some(key) = seg.group {
+                    return if self.expanded_groups.contains(&key) {
+                        self.view_state
+                            .group_at(key)
+                            .map(|group| group.summary_text.clone())
+                            .unwrap_or_default()
+                    } else {
+                        self.view_group_search_text(key)
+                    };
+                }
                 match seg.tool_id.as_deref() {
                     Some(id) => tool_text(id),
                     None => seg
@@ -1705,82 +1901,376 @@ impl MessagesPanel {
     }
 
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
-        let Some(msg) = self
+        let Some(msg_index) = self
             .messages
             .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+            .rposition(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
         else {
             return;
         };
+        if self.view.is_some() {
+            self.view_state.mark_dirty(msg_index);
+        }
+        self.rebuild_tool_row(msg_index);
+    }
+
+    fn rebuild_tool_row(&mut self, msg_index: usize) {
+        let msg = &self.messages[msg_index];
         let DisplayRole::Tool(t) = &msg.role else {
-            unreachable!()
-        };
-        let status = t.status;
-        let Some(seg_idx) = self.cache.find_by_tool_id(tool_id) else {
             return;
         };
-
+        let status = t.status;
+        let Some(seg_idx) = self.cache.find_by_tool_id(&t.id) else {
+            return;
+        };
+        let tool_id = t.id.clone();
         let exp = self
             .expanded_tools
-            .get(tool_id)
+            .get(&tool_id)
             .copied()
             .unwrap_or_default();
         let rctx = self.rctx();
         let tl = Self::build_tool_segment_lines(msg, status, &rctx, exp);
-
         let instructions = msg
             .tool_output
             .as_deref()
             .and_then(|o| o.owned_instructions());
-
         let seg = self.cache.get_mut(seg_idx).unwrap();
         seg.update_with_reuse(tl, &self.hl_worker);
         seg.sync_reveals(self.streaming_text.ms_per_char());
         seg.set_images(message_images(msg));
-
         if let Some(blocks) = instructions {
-            self.upsert_instruction_segment(tool_id, &blocks);
+            self.upsert_instruction_segment(&tool_id, &blocks);
         }
     }
 
     fn rebuild_line_cache(&mut self) {
+        if self.view.is_some() && !self.view_state.inactive() {
+            self.rebuild_view();
+            return;
+        }
+        self.rebuild_full_rows();
+    }
+
+    fn rebuild_full_rows(&mut self) {
+        let start = self.cache.msg_count();
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
-        for i in self.cache.msg_count()..self.messages.len() {
-            let msg = &self.messages[i];
-
-            if let DisplayRole::Tool(t) = &msg.role {
-                let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
-                let status = t.status;
-                let tl = Self::build_tool_segment_lines(msg, status, &self.rctx(), exp);
-                let id = t.id.clone();
-                self.cache.push_spacer_if_needed();
-                let mut seg = Segment::with_tool(id.clone());
-                seg.apply_highlight(tl, &self.hl_worker);
-                seg.sync_reveals(self.streaming_text.ms_per_char());
-                seg.set_images(message_images(msg));
-                self.cache.push(seg);
-                self.cache.reserve_instructions(&id);
-
-                let blocks = msg
-                    .tool_output
-                    .as_deref()
-                    .and_then(|o| o.owned_instructions());
-                if let Some(blocks) = blocks {
-                    self.upsert_instruction_segment(&id, &blocks);
-                }
-            } else {
-                let view = message_view(msg, self.thinking_lines, self.viewport_width);
-                self.cache.push_spacer_if_needed();
-                let mut seg = Segment::with_lines(view.lines, Some(i));
-                seg.gutter = view.gutter;
-                seg.truncation.output = view.collapsed;
-                seg.set_images(message_images(msg));
-                self.cache.push(seg);
-            }
+        for i in start..self.messages.len() {
+            self.push_message_segment(i);
         }
         self.cache.mark_built(self.messages.len());
+    }
+
+    fn push_message_segment(&mut self, i: usize) {
+        let msg = &self.messages[i];
+        if let DisplayRole::Tool(t) = &msg.role {
+            let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
+            let status = t.status;
+            let tl = Self::build_tool_segment_lines(msg, status, &self.rctx(), exp);
+            let id = t.id.clone();
+            self.cache.push_spacer_if_needed();
+            let mut seg = Segment::with_tool(id.clone());
+            seg.apply_highlight(tl, &self.hl_worker);
+            seg.sync_reveals(self.streaming_text.ms_per_char());
+            seg.set_images(message_images(msg));
+            self.cache.push(seg);
+            self.cache.reserve_instructions(&id);
+
+            let blocks = msg
+                .tool_output
+                .as_deref()
+                .and_then(|o| o.owned_instructions());
+            if let Some(blocks) = blocks {
+                self.upsert_instruction_segment(&id, &blocks);
+            }
+        } else {
+            let view = message_view(msg, self.thinking_lines, self.viewport_width);
+            self.cache.push_spacer_if_needed();
+            let mut seg = Segment::with_lines(view.lines, Some(i));
+            seg.gutter = view.gutter;
+            seg.truncation.output = view.collapsed;
+            seg.set_images(message_images(msg));
+            self.cache.push(seg);
+        }
+    }
+
+    /// Builds from the last applied layout when it still covers the
+    /// transcript, and otherwise asks the view for a suffix or a full one.
+    /// Until the first reply lands the full transcript stands in.
+    fn rebuild_view(&mut self) {
+        let Some(view) = self.view.clone() else {
+            return;
+        };
+        if self.messages.is_empty() {
+            return;
+        }
+        if self.view_state.pending.is_some() {
+            if self.view_state.items.is_empty() {
+                self.rebuild_full_rows();
+            }
+            return;
+        }
+        let dirty = self.view_state.dirty_from.take();
+        let covered = self.view_state.covered();
+        let appended = self.messages.len() > covered
+            && self.view_state.stalled_at != Some(self.messages.len());
+        let explicit = self.view_state.reason;
+        let force = self.view_state.force_full;
+        if dirty.is_none() && !appended && !force && explicit.is_empty() {
+            if self.view_state.items.is_empty() {
+                self.rebuild_full_rows();
+            }
+            return;
+        }
+        let had_layout = !self.view_state.items.is_empty();
+        let full = force || !had_layout || !self.view_state.incremental || !explicit.is_empty();
+        let start = if full {
+            0
+        } else {
+            match dirty.or(appended.then_some(covered)) {
+                Some(dirty) => self.view_state.suffix_start(dirty),
+                None => {
+                    self.rebuild_full_rows();
+                    return;
+                }
+            }
+        };
+        let reason = if !explicit.is_empty() {
+            explicit
+        } else if !had_layout {
+            VIEW_LOAD
+        } else if dirty.is_some() {
+            VIEW_UPDATE
+        } else {
+            VIEW_APPEND
+        };
+        self.view_state.reason = "";
+        self.request_view_layout(&view, start, reason);
+        if self.view_state.items.is_empty() {
+            self.rebuild_full_rows();
+        }
+    }
+
+    fn request_view_layout(&mut self, view: &Arc<str>, start: usize, reason: &'static str) {
+        if start >= self.messages.len() {
+            return;
+        }
+        let rows = view::rows(&self.messages, start);
+        let end = start + rows.len();
+        let expanded = self
+            .view_state
+            .groups
+            .iter()
+            .filter(|group| self.expanded_groups.contains(&group.start_msg))
+            .map(|group| group.id.clone())
+            .collect();
+        let ctx = TranscriptCtx {
+            view: Arc::clone(view),
+            start: start + 1,
+            width: body_width(self.viewport_width),
+            reason,
+            live_thinking: !self.streaming_thinking.is_empty(),
+            session_id: self.session_id().map(|id| id.to_string()),
+            task_id: self.task_id().map(ToString::to_string),
+            expanded,
+        };
+        let generation = self.view_state.generation;
+        let rx = self
+            .lua_event_handle
+            .request_transcript_layout(ctx, Arc::new(rows));
+        self.view_state.pending = Some(PendingView {
+            rx,
+            start,
+            end,
+            generation,
+        });
+        self.view_state.force_full = false;
+        self.view_state.stalled_at = None;
+    }
+
+    fn poll_view_layout(&mut self) -> Dirty {
+        let reply = match self.view_state.pending.as_mut() {
+            Some(pending) => match pending.rx.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Dirty::NO,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+            },
+            None => return Dirty::NO,
+        };
+        let PendingView {
+            start,
+            end,
+            generation,
+            ..
+        } = self.view_state.pending.take().expect("pending view layout");
+        if generation != self.view_state.generation {
+            return Dirty::NO;
+        }
+        match reply {
+            Some(reply) => self.apply_view_reply(reply, start, end),
+            None => self.view_layout_failed(ViewFailure::HostGone),
+        }
+    }
+
+    fn apply_view_reply(
+        &mut self,
+        reply: TranscriptLayoutReply,
+        start: usize,
+        end: usize,
+    ) -> Dirty {
+        let items = match reply {
+            TranscriptLayoutReply::Layout(items) => {
+                self.view_state.failures = 0;
+                self.view_state.stalled_at = None;
+                self.view_problem = None;
+                self.view_problem_reported = false;
+                items
+            }
+            TranscriptLayoutReply::Declined => {
+                self.abandon_view_layout();
+                return Dirty::YES;
+            }
+            TranscriptLayoutReply::Missing => {
+                return self.view_layout_failed(ViewFailure::Missing);
+            }
+            TranscriptLayoutReply::Invalid(why) | TranscriptLayoutReply::Failed(why) => {
+                return self.view_layout_failed(ViewFailure::Reported(why));
+            }
+        };
+        let dirty = self.view_state.dirty_from.take();
+        let seg_start = self.view_state.segment_start_for(start, self.cache.len());
+        self.cache.truncate_for_rebuild(seg_start, start);
+        self.view_state.items.retain(|item| item.end_msg < start);
+        self.view_state.groups.retain(|group| group.end_msg < start);
+        self.view_state.live_group = None;
+        for item in items {
+            self.push_view_item(item);
+        }
+        if let Some(dirty) = dirty {
+            self.view_state.mark_dirty(dirty);
+        }
+        self.cache.mark_built(end);
+        self.live_start = self.cache.len();
+        Dirty::YES
+    }
+
+    fn view_layout_failed(&mut self, failure: ViewFailure) -> Dirty {
+        self.view_state.failures += 1;
+        self.view_state.dirty_from = None;
+        self.view_state.reason = "";
+        self.view_state.stalled_at = Some(self.messages.len());
+        let missing = matches!(&failure, ViewFailure::Missing);
+        let disable = missing || self.view_state.failures >= MAX_VIEW_FAILURES;
+        if disable || self.view_state.items.is_empty() {
+            self.abandon_view_layout();
+        }
+        if !self.view_problem_reported {
+            let view = self.view.as_deref().unwrap_or_default();
+            let problem = match failure {
+                ViewFailure::Missing => VIEW_PROBLEM_FORMAT
+                    .replace("{view}", view)
+                    .replace("{problem}", MISSING_VIEW_PROBLEM),
+                ViewFailure::HostGone => VIEW_PROBLEM_FORMAT
+                    .replace("{view}", view)
+                    .replace("{problem}", HOST_GONE_PROBLEM),
+                ViewFailure::Reported(why) => why,
+            };
+            self.view_problem = Some(problem);
+            self.view_problem_reported = true;
+        }
+        if disable {
+            self.view_state.disabled = true;
+            self.view_problem_reported = false;
+        }
+        Dirty::YES
+    }
+
+    fn abandon_view_layout(&mut self) {
+        self.view_state.items.clear();
+        self.view_state.groups.clear();
+        self.view_state.live_group = None;
+        self.view_state.dirty_from = None;
+        self.view_state.stalled_at = Some(self.messages.len());
+        self.expanded_groups.clear();
+        self.cache.clear();
+        self.rebuild_full_rows();
+        self.live_start = self.cache.len();
+    }
+
+    fn push_view_item(&mut self, item: TranscriptItem) {
+        let (start_msg, end_msg) = view::item_bounds(&item);
+        let seg_start = self.cache.len();
+        if let Some(group) = view::group(&item) {
+            self.cache.push_spacer_if_needed();
+            let summary_seg = self.cache.len();
+            let lines = view::snapshot_lines(&group.body);
+            let gutter = view::group_gutter(group.gutter.as_deref(), &group.gutter_style);
+            let expanded = self.expanded_groups.contains(&start_msg);
+            let live = group.live && !expanded;
+            self.cache.push(Segment::summary(
+                Some(start_msg),
+                lines,
+                gutter,
+                group.gutter_spins,
+            ));
+            self.view_state.groups.push(view::ViewGroup {
+                id: group.id.clone(),
+                start_msg,
+                end_msg,
+                summary_seg,
+                body: group.body.clone(),
+                summary_text: view::snapshot_text(&group.body),
+                gutter: group.gutter.clone(),
+                gutter_style: group.gutter_style.clone(),
+            });
+            if live {
+                self.view_state.live_group = Some(start_msg);
+            }
+            if expanded {
+                for msg in start_msg..=end_msg {
+                    self.push_message_segment(msg);
+                }
+            }
+        } else {
+            self.push_message_segment(start_msg);
+        }
+        self.view_state.record_item(start_msg, end_msg, seg_start);
+    }
+
+    fn rebake_view_summaries(&mut self) {
+        let rebakes: Vec<(usize, Vec<Line<'static>>, Span<'static>)> = self
+            .view_state
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.summary_seg,
+                    view::snapshot_lines(&group.body),
+                    view::group_gutter(group.gutter.as_deref(), &group.gutter_style),
+                )
+            })
+            .collect();
+        for (seg, lines, gutter) in rebakes {
+            if let Some(seg) = self.cache.get_mut(seg) {
+                seg.rebake_summary(lines, gutter);
+            }
+        }
+    }
+
+    fn view_group_search_text(&self, key: usize) -> String {
+        let Some(group) = self.view_state.group_at(key) else {
+            return String::new();
+        };
+        let end = group.end_msg.min(self.messages.len().saturating_sub(1));
+        let mut out = String::new();
+        for msg in &self.messages[group.start_msg..=end] {
+            out.push_str(&message_and_instruction_text(msg));
+            out.push('\n');
+        }
+        out.push_str(&group.summary_text);
+        out
     }
 
     /// Clamps the scroll position against the document end and applies the
@@ -1866,6 +2356,10 @@ impl MessagesPanel {
             return;
         };
         seg.stale = false;
+        if seg.group.is_some() {
+            self.rebake_view_summaries();
+            return;
+        }
         let Some(tid) = seg.tool_id.clone() else {
             self.reflow_text_segment(seg_idx, width);
             return;
@@ -1951,6 +2445,22 @@ fn message_label(msg: &DisplayMessage, style: &RoleStyle) -> &'static str {
     } else {
         style.label
     }
+}
+
+fn message_and_instruction_text(msg: &DisplayMessage) -> String {
+    let mut text = match &msg.role {
+        DisplayRole::Tool(_) => search_text_for(msg),
+        _ => message_search_text(msg),
+    };
+    if let Some(blocks) = msg
+        .tool_output
+        .as_deref()
+        .and_then(ToolOutput::instructions)
+    {
+        text.push('\n');
+        text.push_str(&instructions_search_text(blocks));
+    }
+    text
 }
 
 /// Starts with the label the reader sees, so a query for "you>" or

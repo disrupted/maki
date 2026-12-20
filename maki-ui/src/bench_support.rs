@@ -12,6 +12,7 @@ use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use maki_lua::{
     EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
     LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
+    TranscriptViewReader,
 };
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
@@ -84,6 +85,7 @@ pub fn app(storage: StateDir) -> App {
         permissions,
         Arc::from([]),
         EventHandle::disconnected_for_test(),
+        TranscriptViewReader::empty(),
     )
 }
 

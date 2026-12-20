@@ -79,8 +79,9 @@ settings in a local table, or export a `setup(opts)` function `init.lua` calls.
 `maki.api.register_transcript_view` lets a plugin choose how the chat groups
 rows and what a collapsed group shows. The TUI keeps scrolling, search,
 expansion, selection and streaming. A view is a `layout` function that returns
-`message` and `group` items, and the host draws them. The host selects a view
-by its full registered name.
+`message` and `group` items, and the host draws them. Select a view by setting
+`ui.transcript_view` to its full registered name. An empty value or `none`
+shows every row.
 
 The standalone `maki-compact` plugin registers `maki-compact.compact` with
 this same public API.

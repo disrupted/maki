@@ -11,7 +11,9 @@ use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
-use crate::components::messages::{ClickOutcome, ScrollPos};
+use crate::components::messages::{
+    ClickOutcome, HOST_GONE_PROBLEM, MAX_VIEW_FAILURES, ScrollPos, VIEW_PROBLEM_FORMAT,
+};
 use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
@@ -35,7 +37,7 @@ use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
 use maki_agent::session::NOTHING_TO_STORE;
-use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::{BASH_TOOL_NAME, ToolRegistry};
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
@@ -54,11 +56,12 @@ use maki_lua::test_support::{
     probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
-    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
-    InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
-    LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
-    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, EventHandle, FloatConfig,
+    HintEntry, HintReader, InputRequest, InputRulesReader, InputSubmit, KeybindTicket,
+    KeymapReader, LuaCommandInfo, LuaCommandReader, Missing, PASTE, PackCommand, PackPlan,
+    PackPreparation, PackReport, Permission, PlanActionOutcome, PluginHost, PluginPermissions,
+    SegmentEntry, SessionEndReason, Split, TextEdit, TranscriptViewReader, UiAction, WinCommand,
+    WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -195,7 +198,21 @@ fn set_zone(app: &mut App, zone: SelectionZone, area: Rect) {
 }
 
 fn build_app(dir: StateDir, writer: Arc<StorageWriter>) -> App {
-    build_app_with_lua(dir, writer, LuaCommandReader::empty())
+    build_app_with_ui_config(dir, writer, UiConfig::default())
+}
+
+fn build_app_with_ui_config(dir: StateDir, writer: Arc<StorageWriter>, ui_config: UiConfig) -> App {
+    let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
+    build_app_with_session(
+        dir,
+        writer,
+        LuaCommandReader::empty(),
+        tab,
+        test_permissions(false),
+        ui_config,
+        EventHandle::disconnected_for_test(),
+        TranscriptViewReader::empty(),
+    )
 }
 
 fn build_app_with_lua(
@@ -204,7 +221,16 @@ fn build_app_with_lua(
     lua_commands: LuaCommandReader,
 ) -> App {
     let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
-    build_app_with_session(dir, writer, lua_commands, tab, test_permissions(false))
+    build_app_with_session(
+        dir,
+        writer,
+        lua_commands,
+        tab,
+        test_permissions(false),
+        UiConfig::default(),
+        EventHandle::disconnected_for_test(),
+        TranscriptViewReader::empty(),
+    )
 }
 
 pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
@@ -220,12 +246,16 @@ pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_app_with_session(
     dir: StateDir,
     writer: Arc<StorageWriter>,
     lua_commands: LuaCommandReader,
     tab: OpenSession,
     permissions: Arc<PermissionManager>,
+    ui_config: UiConfig,
+    lua_event_handle: EventHandle,
+    transcript_view_reader: TranscriptViewReader,
 ) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
@@ -243,11 +273,12 @@ fn build_app_with_session(
         HintReader::empty(),
         InputRulesReader::empty(),
         writer,
-        UiConfig::default(),
+        ui_config,
         100,
         permissions,
         Arc::from([]),
-        maki_lua::EventHandle::disconnected_for_test(),
+        lua_event_handle,
+        transcript_view_reader,
     )
 }
 
@@ -275,7 +306,16 @@ pub(crate) fn test_app() -> App {
 fn spawned_app(tab: OpenSession, permissions: Arc<PermissionManager>) -> App {
     let dir = tmp_state();
     let writer = Arc::new(test_writer(dir.clone()));
-    let mut app = build_app_with_session(dir, writer, LuaCommandReader::empty(), tab, permissions);
+    let mut app = build_app_with_session(
+        dir,
+        writer,
+        LuaCommandReader::empty(),
+        tab,
+        permissions,
+        UiConfig::default(),
+        EventHandle::disconnected_for_test(),
+        TranscriptViewReader::empty(),
+    );
     let (shared_queue, _rx, _notify_rx) = shared_queue::queue();
     app.queue.set_shared(shared_queue);
     app
@@ -323,10 +363,35 @@ fn app_with_hints() -> (App, HintWriterHandle) {
 }
 
 fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+    tempdir_app_with_ui_config(UiConfig::default())
+}
+
+fn tempdir_app_with_ui_config(ui_config: UiConfig) -> (TempDir, StateDir, Arc<StorageWriter>, App) {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let writer = Arc::new(test_writer(dir.clone()));
-    let app = build_app(dir.clone(), Arc::clone(&writer));
+    let app = build_app_with_ui_config(dir.clone(), Arc::clone(&writer), ui_config);
+    (tmp, dir, writer, app)
+}
+
+fn tempdir_app_with_reader(
+    ui_config: UiConfig,
+    transcript_view_reader: TranscriptViewReader,
+) -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let writer = Arc::new(test_writer(dir.clone()));
+    let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
+    let app = build_app_with_session(
+        dir.clone(),
+        Arc::clone(&writer),
+        LuaCommandReader::empty(),
+        tab,
+        test_permissions(false),
+        ui_config,
+        EventHandle::disconnected_for_test(),
+        transcript_view_reader,
+    );
     (tmp, dir, writer, app)
 }
 
@@ -14216,4 +14281,223 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
             Some(COMPACT_INSTRUCTIONS)
         );
     }
+}
+
+#[test]
+fn transcript_views_leave_the_session_payload_unchanged() {
+    let (_full_tmp, _full_dir, _full_writer, mut full) = tempdir_app();
+    let (_view_tmp, _view_dir, _view_writer, mut viewed) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "user.quiet".into(),
+        ..UiConfig::default()
+    });
+    let (_other_tmp, _other_dir, _other_writer, mut other) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "acme.quiet".into(),
+        ..UiConfig::default()
+    });
+
+    for app in [&mut full, &mut viewed, &mut other] {
+        app.status = Status::Streaming;
+        app.run_id = 1;
+        app.update(agent_msg(tool_start("t1", BASH_TOOL_NAME)));
+        app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            call: None,
+            id: "t1".into(),
+            tool: BASH_TOOL_NAME.into(),
+            output: Arc::new(ToolOutput::Plain("output".into())),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: false,
+        }))));
+    }
+
+    let expected = serde_json::to_value(full.export().messages.as_ref()).unwrap();
+    assert_eq!(
+        serde_json::to_value(viewed.export().messages.as_ref()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        serde_json::to_value(other.export().messages.as_ref()).unwrap(),
+        expected
+    );
+
+    let prompt = QueuedMessage {
+        text: "hi".into(),
+        images: Vec::new(),
+    };
+    let full_input = full.build_agent_input(&prompt);
+    let viewed_input = viewed.build_agent_input(&prompt);
+    assert_eq!(viewed_input.message, full_input.message);
+    assert_eq!(viewed_input.mode, full_input.mode);
+    assert_eq!(viewed_input.preamble, full_input.preamble);
+    assert_eq!(viewed_input.workflow, full_input.workflow);
+    assert_eq!(viewed_input.thinking, full_input.thinking);
+    assert_eq!(viewed_input.fast, full_input.fast);
+}
+
+#[test]
+fn transcript_view_is_propagated_to_the_first_chat() {
+    let (_tmp, _dir, _writer, app) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "user.quiet".into(),
+        ..UiConfig::default()
+    });
+
+    assert_eq!(app.transcript_view.as_deref(), Some("user.quiet"));
+    assert_eq!(
+        app.chats[0].transcript_view().map(AsRef::as_ref),
+        Some("user.quiet")
+    );
+}
+
+#[test_case("", None ; "empty_shows_every_row")]
+#[test_case("user.quiet", Some("user.quiet") ; "selects_a_view")]
+#[test_case("  user.quiet  ", Some("user.quiet") ; "trims_a_view")]
+#[test_case(" none ", None ; "trimmed_none_shows_every_row")]
+#[test_case("none", None ; "none_shows_every_row")]
+fn a_configured_view_is_selected(configured: &str, expected: Option<&str>) {
+    let (_tmp, _dir, _writer, app) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: configured.into(),
+        ..UiConfig::default()
+    });
+
+    assert_eq!(app.transcript_view.as_deref(), expected);
+}
+
+#[test]
+fn every_chat_follows_the_configured_view() {
+    let (_tmp, _dir, _writer, mut app) = tempdir_app_with_ui_config(UiConfig {
+        transcript_view: "user.quiet".into(),
+        ..UiConfig::default()
+    });
+    let session = app.state.session.id;
+    app.chats.push(crate::chat::Chat::new(
+        session,
+        Some("task-1"),
+        "Subagent".into(),
+        app.ui_config.clone(),
+        app.lua_event_handle.clone(),
+    ));
+    app.sync_transcript_views();
+
+    for chat in &app.chats {
+        assert_eq!(
+            chat.transcript_view().map(AsRef::as_ref),
+            Some("user.quiet")
+        );
+    }
+}
+
+const TRANSCRIPT_VIEW_PLUGIN: &str = "viewtest";
+const TRANSCRIPT_VIEW_NAME: &str = "viewtest.echo";
+const TRANSCRIPT_VIEW_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "echo",
+  incremental = true,
+  layout = function() return nil end,
+})
+"#;
+const TRANSCRIPT_VIEW_FULL_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "echo",
+  incremental = false,
+  layout = function() return nil end,
+})
+"#;
+const UNRELATED_VIEW_PLUGIN: &str = "otherview";
+const UNRELATED_VIEW_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "extra",
+  layout = function() return nil end,
+})
+"#;
+
+#[test]
+fn a_registered_view_seeds_its_incremental_flag() {
+    let host = new_host();
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+        .unwrap();
+    let (_tmp, _dir, _writer, app) = tempdir_app_with_reader(
+        UiConfig {
+            transcript_view: TRANSCRIPT_VIEW_NAME.into(),
+            ..UiConfig::default()
+        },
+        host.transcript_view_reader(),
+    );
+
+    assert!(app.chats[0].transcript_view_incremental());
+}
+
+#[test]
+fn a_view_generation_change_resyncs_the_active_view() {
+    let host = new_host();
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+        .unwrap();
+    let (_tmp, _dir, _writer, mut app) = tempdir_app_with_reader(
+        UiConfig {
+            transcript_view: TRANSCRIPT_VIEW_NAME.into(),
+            ..UiConfig::default()
+        },
+        host.transcript_view_reader(),
+    );
+    let generation = app.chats[0].transcript_view_generation();
+
+    host.load_source(UNRELATED_VIEW_PLUGIN, UNRELATED_VIEW_SOURCE)
+        .unwrap();
+    app.sync_transcript_views();
+    assert_eq!(app.chats[0].transcript_view_generation(), generation);
+    assert!(app.chats[0].transcript_view_incremental());
+
+    host.unload(TRANSCRIPT_VIEW_PLUGIN).unwrap();
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_FULL_SOURCE)
+        .unwrap();
+    app.sync_transcript_views();
+    assert_eq!(app.chats[0].transcript_view_generation(), generation + 1);
+    assert!(!app.chats[0].transcript_view_incremental());
+
+    host.unload(TRANSCRIPT_VIEW_PLUGIN).unwrap();
+    app.sync_transcript_views();
+    assert_eq!(app.chats[0].transcript_view_generation(), generation + 2);
+    assert!(!app.chats[0].transcript_view_incremental());
+}
+
+#[test]
+fn a_view_problem_is_flashed_once_and_reload_clears_disabled() {
+    let host = new_host();
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+        .unwrap();
+    let (_tmp, _dir, _writer, mut app) = tempdir_app_with_reader(
+        UiConfig {
+            transcript_view: TRANSCRIPT_VIEW_NAME.into(),
+            ..UiConfig::default()
+        },
+        host.transcript_view_reader(),
+    );
+    app.status = Status::Streaming;
+    app.run_id = 1;
+
+    for i in 0..MAX_VIEW_FAILURES {
+        app.update(agent_msg(tool_start(&format!("t{i}"), BASH_TOOL_NAME)));
+        rendered(&mut app);
+        assert_eq!(app.tick(), Dirty::YES);
+        app.sync_transcript_views();
+        if i == 0 {
+            let expected = VIEW_PROBLEM_FORMAT
+                .replace("{view}", TRANSCRIPT_VIEW_NAME)
+                .replace("{problem}", HOST_GONE_PROBLEM);
+            assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
+            app.status_bar.clear_flash();
+        } else {
+            assert_eq!(app.status_bar.flash_text(), None);
+        }
+    }
+    assert!(app.chats[0].transcript_view_disabled());
+    assert_eq!(app.status_bar.flash_text(), None);
+
+    host.unload(TRANSCRIPT_VIEW_PLUGIN).unwrap();
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+        .unwrap();
+    app.sync_transcript_views();
+
+    assert!(!app.chats[0].transcript_view_disabled());
+    assert!(app.chats[0].transcript_view_incremental());
 }
