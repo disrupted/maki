@@ -190,57 +190,246 @@ pub(super) fn group_gutter(gutter: Option<&str>, style: &SpanStyle) -> Span<'sta
     })
 }
 
-/// The rows the UI hands to a layout call, from `start` (0-based) to the end
-/// of the transcript.
-pub(super) fn rows(messages: &[DisplayMessage], start: usize) -> Vec<TranscriptRow> {
-    messages
-        .iter()
-        .enumerate()
-        .skip(start)
-        .map(|(i, msg)| row(i, msg))
-        .collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StructuralRow {
+    kind: RowKind,
+    tool: Option<Arc<str>>,
+    status: Option<&'static str>,
+    running: bool,
+    failed: bool,
+    annotation: Option<Arc<str>>,
+    usage: Option<Arc<str>>,
+    timestamp: Option<Arc<str>>,
+    task_end: Option<&'static str>,
+    background: bool,
+    progress_update: bool,
 }
 
-fn row(index: usize, msg: &DisplayMessage) -> TranscriptRow {
-    let mut row = TranscriptRow {
-        index: index + 1,
-        kind: kind(msg),
-        annotation: msg.annotation.clone(),
-        usage: msg.turn_usage.clone(),
-        timestamp: msg.timestamp.clone(),
-        task_end: msg.task_end.map(outcome),
-        background: msg.background.is_some(),
-        progress_update: msg.progress_update,
-        ..TranscriptRow::default()
-    };
-    match &msg.role {
-        DisplayRole::Tool(tool) => {
-            let (running, failed) = state(msg, tool.status);
-            row.tool = Some(Arc::clone(&tool.name));
-            row.status = Some(status(tool.status));
-            row.running = running;
-            row.failed = failed;
-            row.header = header(msg);
-            row.command = raw_string(msg, COMMAND_KEY);
-            row.path = path(msg);
-            row.diff = diff_counts(msg);
-            row.lines = line_count(msg);
-            row.instructions = instruction_paths(msg);
-        }
-        DisplayRole::PluginItem(item) => {
-            row.tool = Some(Arc::clone(&item.name));
-            row.status = Some(match item.status {
-                ChatItemStatus::Running => STATUS_IN_PROGRESS,
-                ChatItemStatus::Done => STATUS_SUCCESS,
-                ChatItemStatus::Failed => STATUS_ERROR,
-                ChatItemStatus::Cancelled => STATUS_CANCELLED,
-            });
-            row.running = item.status == ChatItemStatus::Running;
-            row.failed = item.status == ChatItemStatus::Failed;
-        }
-        _ => {}
+#[derive(Clone)]
+struct ContentRow {
+    header: Option<Arc<str>>,
+    command: Option<Arc<str>>,
+    path: Option<Arc<str>>,
+    diff: Option<(usize, usize)>,
+    lines: Option<usize>,
+    instructions: Arc<[Arc<str>]>,
+    raw_input: Option<Arc<serde_json::Value>>,
+    output: Option<Arc<ToolOutput>>,
+}
+
+impl PartialEq for ContentRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.command == other.command
+            && self.path == other.path
+            && self.diff == other.diff
+            && self.lines == other.lines
+            && self.instructions == other.instructions
     }
-    row
+}
+
+impl Eq for ContentRow {}
+
+#[derive(PartialEq, Eq)]
+struct PreparedRow {
+    structural: StructuralRow,
+    content: Option<ContentRow>,
+}
+
+impl ContentRow {
+    fn prepare(msg: &DisplayMessage) -> Self {
+        Self {
+            header: header(msg),
+            command: raw_string(msg, COMMAND_KEY),
+            path: path(msg),
+            diff: diff_counts(msg),
+            lines: line_count(msg),
+            instructions: instruction_paths(msg),
+            raw_input: msg.tool_raw_input.clone(),
+            output: msg.tool_output.clone(),
+        }
+    }
+
+    fn refresh(msg: &DisplayMessage, previous: Option<&Self>) -> Self {
+        if let Some(prev) = previous
+            && prev.header.as_deref() == current_header(msg)
+            && prev.raw_input.as_ref().map(Arc::as_ptr)
+                == msg.tool_raw_input.as_ref().map(Arc::as_ptr)
+            && prev.output.as_ref().map(Arc::as_ptr) == msg.tool_output.as_ref().map(Arc::as_ptr)
+        {
+            return prev.clone();
+        }
+        Self::prepare(msg)
+    }
+}
+
+impl PreparedRow {
+    fn prepare(msg: &DisplayMessage, redacted: bool, previous: Option<&ContentRow>) -> Self {
+        let mut structural = StructuralRow {
+            kind: kind(msg),
+            tool: None,
+            status: None,
+            running: false,
+            failed: false,
+            annotation: msg.annotation.as_deref().map(Arc::from),
+            usage: msg.turn_usage.as_deref().map(Arc::from),
+            timestamp: msg.timestamp.as_deref().map(Arc::from),
+            task_end: msg.task_end.map(outcome),
+            background: msg.background.is_some(),
+            progress_update: msg.progress_update,
+        };
+        match &msg.role {
+            DisplayRole::Tool(tool) => {
+                let (running, failed) = state(msg, tool.status);
+                structural.tool = Some(Arc::clone(&tool.name));
+                structural.status = Some(status(tool.status));
+                structural.running = running;
+                structural.failed = failed;
+            }
+            DisplayRole::PluginItem(item) => {
+                structural.tool = Some(Arc::clone(&item.name));
+                structural.status = Some(match item.status {
+                    ChatItemStatus::Running => STATUS_IN_PROGRESS,
+                    ChatItemStatus::Done => STATUS_SUCCESS,
+                    ChatItemStatus::Failed => STATUS_ERROR,
+                    ChatItemStatus::Cancelled => STATUS_CANCELLED,
+                });
+                structural.running = item.status == ChatItemStatus::Running;
+                structural.failed = item.status == ChatItemStatus::Failed;
+            }
+            _ => {}
+        }
+        let content = (!redacted && matches!(msg.role, DisplayRole::Tool(_)))
+            .then(|| ContentRow::refresh(msg, previous));
+        Self {
+            structural,
+            content,
+        }
+    }
+
+    fn to_row(&self, index: usize) -> TranscriptRow {
+        let structural = &self.structural;
+        let mut row = TranscriptRow {
+            index: index + 1,
+            kind: structural.kind,
+            tool: structural.tool.clone(),
+            status: structural.status,
+            running: structural.running,
+            failed: structural.failed,
+            annotation: structural.annotation.clone(),
+            usage: structural.usage.clone(),
+            timestamp: structural.timestamp.clone(),
+            task_end: structural.task_end,
+            background: structural.background,
+            progress_update: structural.progress_update,
+            ..TranscriptRow::default()
+        };
+        if let Some(content) = &self.content {
+            row.header = content.header.clone();
+            row.command = content.command.clone();
+            row.path = content.path.clone();
+            row.diff = content.diff;
+            row.lines = content.lines;
+            row.instructions = Arc::clone(&content.instructions);
+        }
+        row
+    }
+}
+
+/// Prepared row metadata per message, reused across layout requests and
+/// invalidated only for the message that changed. Content metadata is absent
+/// when the active view is redacted.
+#[derive(Default)]
+pub(super) struct PreparedRows {
+    redacted: bool,
+    entries: Vec<Option<Arc<PreparedRow>>>,
+    #[cfg(test)]
+    prepares: usize,
+}
+
+impl PreparedRows {
+    pub fn redacted(&self) -> bool {
+        self.redacted
+    }
+
+    pub fn set_redacted(&mut self, redacted: bool) {
+        if self.redacted != redacted {
+            self.redacted = redacted;
+            self.entries.clear();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn invalidate(&mut self, index: usize) {
+        if let Some(slot) = self.entries.get_mut(index) {
+            *slot = None;
+        }
+    }
+
+    /// Re-prepares `index` and says whether anything the active view can
+    /// observe changed.
+    pub fn refresh(&mut self, messages: &[DisplayMessage], index: usize) -> bool {
+        let Some(msg) = messages.get(index) else {
+            return false;
+        };
+        if self.entries.len() <= index {
+            self.entries.resize_with(index + 1, || None);
+        }
+        let previous = self.entries[index].as_ref().map(Arc::clone);
+        let prepared = self.prepare(msg, previous.as_deref());
+        let changed = previous.as_deref() != Some(prepared.as_ref());
+        self.entries[index] = Some(prepared);
+        changed
+    }
+
+    /// The rows the UI hands to a layout call, from `start` (0-based) to the
+    /// end of the transcript. Unchanged messages reuse their prepared entry.
+    pub fn rows(&mut self, messages: &[DisplayMessage], start: usize) -> Vec<TranscriptRow> {
+        self.entries.truncate(messages.len());
+        self.entries.resize_with(messages.len(), || None);
+        let mut rows = Vec::with_capacity(messages.len().saturating_sub(start));
+        for (index, msg) in messages.iter().enumerate().skip(start) {
+            let prepared = match &self.entries[index] {
+                Some(prepared) => Arc::clone(prepared),
+                None => {
+                    let prepared = self.prepare(msg, None);
+                    self.entries[index] = Some(Arc::clone(&prepared));
+                    prepared
+                }
+            };
+            rows.push(prepared.to_row(index));
+        }
+        rows
+    }
+
+    fn prepare(
+        &mut self,
+        msg: &DisplayMessage,
+        previous: Option<&PreparedRow>,
+    ) -> Arc<PreparedRow> {
+        #[cfg(test)]
+        {
+            self.prepares += 1;
+        }
+        Arc::new(PreparedRow::prepare(
+            msg,
+            self.redacted,
+            previous.and_then(|row| row.content.as_ref()),
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn prepares(&self) -> usize {
+        self.prepares
+    }
+}
+
+#[cfg(test)]
+fn row(index: usize, msg: &DisplayMessage) -> TranscriptRow {
+    PreparedRow::prepare(msg, false, None).to_row(index)
 }
 
 fn kind(msg: &DisplayMessage) -> RowKind {
@@ -290,34 +479,37 @@ fn state(msg: &DisplayMessage, status: ToolStatus) -> (bool, bool) {
     (running, failed)
 }
 
-fn header(msg: &DisplayMessage) -> Option<String> {
+fn current_header(msg: &DisplayMessage) -> Option<&str> {
     msg.text
         .split(NEWLINE)
         .next()
         .filter(|header| !header.is_empty())
-        .map(str::to_owned)
 }
 
-fn raw_string(msg: &DisplayMessage, key: &str) -> Option<String> {
+fn header(msg: &DisplayMessage) -> Option<Arc<str>> {
+    current_header(msg).map(Arc::from)
+}
+
+fn raw_string(msg: &DisplayMessage, key: &str) -> Option<Arc<str>> {
     msg.tool_raw_input
         .as_deref()
         .and_then(|input| input.get(key))
         .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
+        .map(Arc::from)
 }
 
-fn path(msg: &DisplayMessage) -> Option<String> {
+fn path(msg: &DisplayMessage) -> Option<Arc<str>> {
     if let Some(path) = msg.tool_output.as_deref().and_then(output_path) {
         return Some(path);
     }
     PATH_KEYS.iter().find_map(|key| raw_string(msg, key))
 }
 
-fn output_path(output: &ToolOutput) -> Option<String> {
+fn output_path(output: &ToolOutput) -> Option<Arc<str>> {
     match output {
         ToolOutput::ReadCode { path, .. }
         | ToolOutput::Diff { path, .. }
-        | ToolOutput::WriteCode { path, .. } => Some(path.clone()),
+        | ToolOutput::WriteCode { path, .. } => Some(Arc::from(path.as_str())),
         _ => None,
     }
 }
@@ -359,15 +551,19 @@ fn diff_counts(msg: &DisplayMessage) -> Option<(usize, usize)> {
     Some((added, removed))
 }
 
-fn instruction_paths(msg: &DisplayMessage) -> Vec<String> {
+fn instruction_paths(msg: &DisplayMessage) -> Arc<[Arc<str>]> {
     let Some(blocks): Option<&[InstructionBlock]> = msg
         .tool_output
         .as_deref()
         .and_then(ToolOutput::instructions)
     else {
-        return Vec::new();
+        return Arc::from([]);
     };
-    blocks.iter().map(|block| block.path.clone()).collect()
+    blocks
+        .iter()
+        .map(|block| Arc::from(block.path.as_str()))
+        .collect::<Vec<_>>()
+        .into()
 }
 
 #[cfg(test)]
@@ -543,7 +739,13 @@ mod tests {
         let row = row(0, &msg);
         assert_eq!(row.path.as_deref(), Some("/tmp/agents.md"));
         assert_eq!(row.lines, Some(2));
-        assert_eq!(row.instructions, ["AGENTS.md"]);
+        assert_eq!(
+            row.instructions
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            ["AGENTS.md"]
+        );
         assert!(row.diff.is_none());
     }
 
@@ -593,5 +795,97 @@ mod tests {
         let row = row(0, &msg);
         assert!(row.lines.is_some());
         assert!(!format!("{row:?}").contains("line\nline"));
+    }
+
+    #[test]
+    fn prepared_rows_reuse_unchanged_entries() {
+        let mut msg = tool("edit", ToolStatus::Success);
+        msg.annotation = Some(ANNOTATION.into());
+        msg.tool_output = Some(Arc::new(ToolOutput::Diff {
+            path: "/tmp/x".into(),
+            before: "a\nb\nc".into(),
+            after: "a\nB\nc\nd".into(),
+            summary: String::new(),
+        }));
+        let messages = vec![msg];
+        let mut cache = PreparedRows::default();
+        let first = cache.rows(&messages, 0);
+        let prepares = cache.prepares();
+        let second = cache.rows(&messages, 0);
+
+        assert_eq!(cache.prepares(), prepares, "repeated rows rescan the body");
+        assert_eq!(first, second);
+        assert_eq!(second[0].diff, Some((2, 1)));
+        assert_eq!(second[0].annotation.as_deref(), Some(ANNOTATION));
+    }
+
+    #[test]
+    fn redacted_rows_skip_content_preparation() {
+        let mut msg = tool("edit", ToolStatus::Success);
+        msg.annotation = Some(ANNOTATION.into());
+        msg.timestamp = Some(TIMESTAMP.into());
+        msg.tool_raw_input = Some(Arc::new(serde_json::json!({ "command": "ls" })));
+        msg.tool_output = Some(Arc::new(ToolOutput::ReadCode {
+            path: "/tmp/agents.md".into(),
+            start_line: 1,
+            lines: vec!["one".into(), "two".into()],
+            total_lines: 2,
+            instructions: Some(vec![InstructionBlock {
+                path: "AGENTS.md".into(),
+                content: "follow".into(),
+            }]),
+        }));
+        let mut cache = PreparedRows::default();
+        cache.set_redacted(true);
+        let rows = cache.rows(&[msg], 0);
+
+        assert_eq!(rows[0].kind, RowKind::Tool);
+        assert_eq!(rows[0].tool.as_deref(), Some("edit"));
+        assert_eq!(rows[0].status, Some(STATUS_SUCCESS));
+        assert_eq!(rows[0].annotation.as_deref(), Some(ANNOTATION));
+        assert_eq!(rows[0].timestamp.as_deref(), Some(TIMESTAMP));
+        assert!(rows[0].header.is_none());
+        assert!(rows[0].command.is_none());
+        assert!(rows[0].path.is_none());
+        assert!(rows[0].diff.is_none());
+        assert!(rows[0].lines.is_none());
+        assert!(rows[0].instructions.is_empty());
+    }
+
+    #[test]
+    fn refresh_reports_only_observable_changes() {
+        let mut messages = vec![tool(BASH_TOOL_NAME, ToolStatus::InProgress)];
+        let mut cache = PreparedRows::default();
+        cache.rows(&messages, 0);
+
+        messages[0].text.push_str("\nmore output");
+        assert!(!cache.refresh(&messages, 0));
+
+        messages[0].annotation = Some(ANNOTATION.into());
+        assert!(cache.refresh(&messages, 0));
+
+        let mut msg = tool("read", ToolStatus::Success);
+        msg.tool_output = Some(Arc::new(ToolOutput::ReadCode {
+            path: "/tmp/x".into(),
+            start_line: 1,
+            lines: vec!["one".into()],
+            total_lines: 1,
+            instructions: None,
+        }));
+        let mut messages = vec![msg];
+        let mut cache = PreparedRows::default();
+        cache.set_redacted(true);
+        cache.rows(&messages, 0);
+        messages[0].tool_output = Some(Arc::new(ToolOutput::ReadCode {
+            path: "/tmp/y".into(),
+            start_line: 1,
+            lines: vec!["one".into(), "two".into()],
+            total_lines: 2,
+            instructions: None,
+        }));
+        assert!(
+            !cache.refresh(&messages, 0),
+            "content changes are invisible to a redacted view"
+        );
     }
 }
