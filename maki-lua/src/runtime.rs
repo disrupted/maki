@@ -107,7 +107,7 @@ use crate::plugin_permissions::{
 
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
 const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
-const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
+pub(crate) const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
 /// How long a handler whose jobs are all gone still has to call `ctx:finish()`.
 const FINISH_GRACE: Duration = Duration::from_millis(50);
 const NIL_WITHOUT_FINISH_MSG: &str =
@@ -2557,7 +2557,7 @@ async fn run_awaited<F: Future>(
 
 /// [`run_awaited`] without the drain hold, for code a reload must not wait
 /// on, yet that still ends with its caller's cancel and deadline.
-async fn run_abandonable<F: Future>(
+pub(crate) async fn run_abandonable<F: Future>(
     lua: &Lua,
     cancel: CancelToken,
     deadline: Option<Instant>,

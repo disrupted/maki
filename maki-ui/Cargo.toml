@@ -79,5 +79,9 @@ harness = false
 name = "streaming"
 harness = false
 
+[[bench]]
+name = "transcript_views"
+harness = false
+
 [lints]
 workspace = true

@@ -14428,6 +14428,40 @@ fn a_registered_view_seeds_its_incremental_flag() {
 }
 
 #[test]
+fn a_redacted_view_seeds_its_redacted_flag() {
+    let host = new_host();
+    host.load_source_with_permissions(
+        TRANSCRIPT_VIEW_PLUGIN,
+        TRANSCRIPT_VIEW_SOURCE,
+        PluginPermissions::denied(),
+    )
+    .unwrap();
+    let (_tmp, _dir, _writer, app) = tempdir_app_with_reader(
+        UiConfig {
+            transcript_view: TRANSCRIPT_VIEW_NAME.into(),
+            ..UiConfig::default()
+        },
+        host.transcript_view_reader(),
+    );
+
+    assert!(app.chats[0].transcript_view_redacted());
+}
+
+#[test]
+fn sync_transcript_views_does_not_poll_without_a_view() {
+    let host = new_host();
+    let (_tmp, _dir, _writer, mut app) =
+        tempdir_app_with_reader(UiConfig::default(), host.transcript_view_reader());
+    let generation = app.transcript_views_generation;
+    host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+        .unwrap();
+
+    app.sync_transcript_views();
+
+    assert_eq!(app.transcript_views_generation, generation);
+}
+
+#[test]
 fn a_view_generation_change_resyncs_the_active_view() {
     let host = new_host();
     host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)

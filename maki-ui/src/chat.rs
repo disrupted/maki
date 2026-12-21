@@ -414,16 +414,27 @@ impl Chat {
         self.messages_panel.scroll_to_segment(segment_index);
     }
 
-    pub(crate) fn set_transcript_view(&mut self, view: Option<Arc<str>>, incremental: bool) {
-        self.messages_panel.set_view(view, incremental);
+    pub(crate) fn set_transcript_view(
+        &mut self,
+        view: Option<Arc<str>>,
+        incremental: bool,
+        redacted: bool,
+    ) {
+        self.messages_panel.set_view(view, incremental, redacted);
     }
 
     pub(crate) fn transcript_view(&self) -> Option<&Arc<str>> {
         self.messages_panel.active_view()
     }
 
-    pub(crate) fn sync_transcript_view(&mut self, incremental: bool, registered: bool) {
-        self.messages_panel.sync_view(incremental, registered);
+    pub(crate) fn sync_transcript_view(
+        &mut self,
+        incremental: bool,
+        redacted: bool,
+        registered: bool,
+    ) {
+        self.messages_panel
+            .sync_view(incremental, redacted, registered);
     }
 
     pub(crate) fn take_transcript_problem(&mut self) -> Option<String> {
@@ -433,6 +444,11 @@ impl Chat {
     #[cfg(test)]
     pub(crate) fn transcript_view_incremental(&self) -> bool {
         self.messages_panel.view_incremental()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transcript_view_redacted(&self) -> bool {
+        self.messages_panel.view_redacted()
     }
 
     #[cfg(test)]

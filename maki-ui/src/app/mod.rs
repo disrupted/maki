@@ -698,16 +698,16 @@ impl App {
         transcript_view_reader: TranscriptViewReader,
     ) -> Self {
         let transcript_view = configured_transcript_view(&ui_config);
-        let (transcript_views_generation, transcript_view_incremental) = {
+        let (transcript_views_generation, transcript_view_incremental, transcript_view_redacted) = {
             let snapshot = transcript_view_reader.load();
-            let incremental = transcript_view.as_ref().is_some_and(|view| {
-                snapshot
-                    .views
-                    .iter()
-                    .find(|info| &info.name == view)
-                    .is_some_and(|info| info.incremental)
-            });
-            (snapshot.generation, incremental)
+            let info = transcript_view
+                .as_ref()
+                .and_then(|view| snapshot.views.iter().find(|info| &info.name == view));
+            (
+                snapshot.generation,
+                info.is_some_and(|info| info.incremental),
+                info.is_some_and(|info| info.redacted),
+            )
         };
         scrollbar::set_enabled(ui_config.scrollbar);
         let state = SessionState::from_session(session, model, &storage);
@@ -815,7 +815,11 @@ impl App {
             mailbox: None,
             restoring: Arc::new(AtomicBool::new(false)),
         };
-        app.chats[0].set_transcript_view(app.transcript_view.clone(), transcript_view_incremental);
+        app.chats[0].set_transcript_view(
+            app.transcript_view.clone(),
+            transcript_view_incremental,
+            transcript_view_redacted,
+        );
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
         // `--yolo` until its own meta is read back here.
@@ -1925,14 +1929,18 @@ impl App {
     /// The view is app-wide, so every chat follows it, including tabs that
     /// opened later. A view's layout failure is flashed once.
     pub(crate) fn sync_transcript_views(&mut self) {
+        if self.transcript_view.is_none() {
+            return;
+        }
         let snapshot = self.transcript_view_reader.load();
         let generation = snapshot.generation;
         let view_info = self
             .transcript_view
             .as_ref()
             .and_then(|view| snapshot.views.iter().find(|info| &info.name == view));
-        let registered = self.transcript_view.is_none() || view_info.is_some();
+        let registered = view_info.is_some();
         let incremental = view_info.is_some_and(|info| info.incremental);
+        let redacted = view_info.is_some_and(|info| info.redacted);
         drop(snapshot);
         let generation_changed = generation != self.transcript_views_generation;
         if generation_changed {
@@ -1941,9 +1949,9 @@ impl App {
         let mut problems = Vec::new();
         for chat in &mut self.chats {
             if chat.transcript_view() != self.transcript_view.as_ref() {
-                chat.set_transcript_view(self.transcript_view.clone(), incremental);
+                chat.set_transcript_view(self.transcript_view.clone(), incremental, redacted);
             } else if generation_changed {
-                chat.sync_transcript_view(incremental, registered);
+                chat.sync_transcript_view(incremental, redacted, registered);
             }
             problems.extend(chat.take_transcript_problem());
         }

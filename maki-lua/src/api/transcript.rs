@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use maki_agent::cancel::CancelToken;
 use maki_agent::{BufferSnapshot, SpanStyle};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::plugin::DeclAuthority;
@@ -13,7 +14,10 @@ use tokio::time::timeout;
 use crate::api::ui::buf::{buf_from_reply, parse_style};
 use crate::api::util::convert::TableExt;
 use crate::plugin_permissions::{Permission, PluginReach};
-use crate::runtime::{ConfigScope, plugin_loaded, run_detached, strip_traceback, warn_plugin_once};
+use crate::runtime::{
+    ConfigScope, INTERRUPT_DEADLINE_MSG, plugin_loaded, run_abandonable, strip_traceback,
+    warn_plugin_once,
+};
 
 const USER_PREFIX: &str = "user";
 const MAKI_PREFIX: &str = "maki";
@@ -56,6 +60,8 @@ const COVERAGE_ERR: &str = "the items do not cover every received row";
 
 pub const LAYOUT_DEADLINE: Duration = Duration::from_millis(500);
 
+const ROW_ALWAYS_FIELDS: usize = 6;
+
 /// The kinds a transcript row can have, as `layout` sees them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowKind {
@@ -95,15 +101,15 @@ pub struct TranscriptRow {
     pub status: Option<&'static str>,
     pub running: bool,
     pub failed: bool,
-    pub header: Option<String>,
-    pub command: Option<String>,
-    pub annotation: Option<String>,
-    pub path: Option<String>,
+    pub header: Option<Arc<str>>,
+    pub command: Option<Arc<str>>,
+    pub annotation: Option<Arc<str>>,
+    pub path: Option<Arc<str>>,
     pub diff: Option<(usize, usize)>,
     pub lines: Option<usize>,
-    pub instructions: Vec<String>,
-    pub usage: Option<String>,
-    pub timestamp: Option<String>,
+    pub instructions: Arc<[Arc<str>]>,
+    pub usage: Option<Arc<str>>,
+    pub timestamp: Option<Arc<str>>,
     pub task_end: Option<&'static str>,
     pub background: bool,
     pub progress_update: bool,
@@ -173,6 +179,7 @@ pub enum TranscriptLayoutReply {
 pub struct TranscriptViewInfo {
     pub name: Arc<str>,
     pub incremental: bool,
+    pub redacted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -246,6 +253,7 @@ fn publish(lua: &Lua) {
         .map(|(name, view)| TranscriptViewInfo {
             name: Arc::clone(name),
             incremental: view.incremental,
+            redacted: view.redacted,
         })
         .collect();
     if let Some(writer) = lua.app_data_ref::<TranscriptViewWriter>() {
@@ -421,12 +429,31 @@ fn register_transcript_view(
     Ok(full.to_string())
 }
 
+fn row_field_count(row: &TranscriptRow, redacted: bool) -> usize {
+    let mut fields = usize::from(row.tool.is_some())
+        + usize::from(row.status.is_some())
+        + usize::from(row.annotation.is_some())
+        + usize::from(row.lines.is_some())
+        + usize::from(row.usage.is_some())
+        + usize::from(row.timestamp.is_some())
+        + usize::from(row.task_end.is_some())
+        + ROW_ALWAYS_FIELDS;
+    if !redacted {
+        fields += usize::from(row.header.is_some())
+            + usize::from(row.command.is_some())
+            + usize::from(row.path.is_some())
+            + usize::from(row.diff.is_some())
+            + usize::from(!row.instructions.is_empty());
+    }
+    fields
+}
+
 fn row_to_lua(lua: &Lua, row: &TranscriptRow, redacted: bool) -> LuaResult<Table> {
-    let t = lua.create_table()?;
+    let t = lua.create_table_with_capacity(row_field_count(row, redacted), 0)?;
     t.set("index", row.index)?;
     t.set("kind", row.kind.as_str())?;
     if let Some(tool) = &row.tool {
-        t.set("tool", tool.as_ref())?;
+        t.set("tool", &**tool)?;
     }
     if let Some(status) = row.status {
         t.set("status", status)?;
@@ -435,13 +462,13 @@ fn row_to_lua(lua: &Lua, row: &TranscriptRow, redacted: bool) -> LuaResult<Table
     t.set("failed", row.failed)?;
     if !redacted {
         if let Some(header) = &row.header {
-            t.set("header", header.as_str())?;
+            t.set("header", &**header)?;
         }
         if let Some(command) = &row.command {
-            t.set("command", command.as_str())?;
+            t.set("command", &**command)?;
         }
         if let Some(path) = &row.path {
-            t.set("path", path.as_str())?;
+            t.set("path", &**path)?;
         }
         if let Some((added, removed)) = row.diff {
             let diff = lua.create_table()?;
@@ -452,22 +479,22 @@ fn row_to_lua(lua: &Lua, row: &TranscriptRow, redacted: bool) -> LuaResult<Table
         if !row.instructions.is_empty() {
             let paths = lua.create_table_with_capacity(row.instructions.len(), 0)?;
             for (i, path) in row.instructions.iter().enumerate() {
-                paths.raw_set(i + 1, path.as_str())?;
+                paths.raw_set(i + 1, &**path)?;
             }
             t.set("instructions", paths)?;
         }
     }
     if let Some(annotation) = &row.annotation {
-        t.set("annotation", annotation.as_str())?;
+        t.set("annotation", &**annotation)?;
     }
     if let Some(lines) = row.lines {
         t.set("lines", lines)?;
     }
     if let Some(usage) = &row.usage {
-        t.set("usage", usage.as_str())?;
+        t.set("usage", &**usage)?;
     }
     if let Some(timestamp) = &row.timestamp {
-        t.set("timestamp", timestamp.as_str())?;
+        t.set("timestamp", &**timestamp)?;
     }
     if let Some(task_end) = row.task_end {
         t.set("task_end", task_end)?;
@@ -477,12 +504,13 @@ fn row_to_lua(lua: &Lua, row: &TranscriptRow, redacted: bool) -> LuaResult<Table
     Ok(t)
 }
 
-/// `rows` is a table whose `__index` builds one row per access: a provider
-/// reading only the tail never pays for the rest.
+/// `rows` is a lazy table whose `__index` materializes one row and caches it
+/// in the proxy: repeated reads in one layout call reuse the same table, while
+/// a provider reading only the tail never pays for the rest.
 fn rows_table(lua: &Lua, rows: Arc<Vec<TranscriptRow>>, redacted: bool) -> LuaResult<Table> {
     let table = lua.create_table()?;
     let len = rows.len();
-    let index = lua.create_function(move |lua, (_t, key): (Table, Value)| {
+    let index = lua.create_function(move |lua, (t, key): (Table, Value)| {
         let Value::Integer(key) = key else {
             return Ok(Value::Nil);
         };
@@ -492,7 +520,9 @@ fn rows_table(lua: &Lua, rows: Arc<Vec<TranscriptRow>>, redacted: bool) -> LuaRe
         let Some(row) = one_based.checked_sub(1).and_then(|i| rows.get(i)) else {
             return Ok(Value::Nil);
         };
-        Ok(Value::Table(row_to_lua(lua, row, redacted)?))
+        let materialized = row_to_lua(lua, row, redacted)?;
+        t.raw_set(key, &materialized)?;
+        Ok(Value::Table(materialized))
     })?;
     let meta = lua.create_table()?;
     meta.set("__index", index)?;
@@ -696,6 +726,10 @@ pub(crate) async fn layout(
         Ok(Ok(value)) => value,
         Ok(Err(e)) => {
             let error = strip_traceback(&e);
+            if error.contains(INTERRUPT_DEADLINE_MSG) {
+                tracing::warn!(view = view.as_ref(), "transcript view timed out");
+                return TranscriptLayoutReply::Failed(TIMED_OUT_ERR.replace("{view}", &view));
+            }
             tracing::warn!(view = view.as_ref(), error = %error, "transcript view failed");
             return TranscriptLayoutReply::Failed(
                 THREW_ERR
@@ -725,13 +759,23 @@ pub(crate) async fn layout(
 }
 
 /// Runs a view in a task of its own so `maki.ui.buf` works inside `layout`
-/// and the buf store is swept when the call ends.
+/// and the buf store is swept when the call ends. The task carries the layout
+/// deadline, so the watchdog can interrupt a provider that never yields and
+/// abandonment handles one parked in an await.
 pub(crate) async fn run_layout(
     lua: &Lua,
     ctx: TranscriptCtx,
     rows: Arc<Vec<TranscriptRow>>,
 ) -> TranscriptLayoutReply {
-    run_detached(lua, async { layout(lua, ctx, rows).await }).await
+    let view = Arc::clone(&ctx.view);
+    let deadline = Some(Instant::now() + LAYOUT_DEADLINE);
+    match run_abandonable(lua, CancelToken::none(), deadline, layout(lua, ctx, rows)).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            tracing::warn!(view = view.as_ref(), "transcript view timed out");
+            TranscriptLayoutReply::Failed(TIMED_OUT_ERR.replace("{view}", &view))
+        }
+    }
 }
 
 lua_table! {
@@ -754,7 +798,9 @@ mod tests {
     use crate::api::util::command::UiAction;
     use crate::plugin_permissions::PluginPermissions;
     use crate::runtime::ConfigScope;
-    use crate::test_support::{BundledLoad, load_source_as_bundled, wait_reply};
+    use crate::test_support::{
+        BundledLoad, fire_autocmd, load_source_as_bundled, wait_next, wait_reply,
+    };
 
     const VIEW: &str = "quiet";
     const PACKAGE: &str = "acme";
@@ -770,6 +816,33 @@ mod tests {
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
     const NO_REPLY: &str = "the transcript layout request never answered";
     const CONTENT_FIELDS: [&str; 5] = ["header", "command", "path", "diff", "instructions"];
+    const SPIN_VIEW_PLUGIN: &str = "spinview";
+    const SPIN_VIEW: &str = "spinview.spin";
+    const SAFE_VIEW: &str = "spinview.safe";
+    const SPIN_STARTED: &str = "spin started";
+    const PROBE_DONE: &str = "probe done";
+    const SPINNING_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "spin",
+  layout = function(rows, ctx)
+    local body = maki.ui.buf({ scratch = true })
+    body:line("stale")
+    maki.ui.flash("spin started")
+    while true do end
+  end,
+})
+maki.api.register_transcript_view({
+  name = "safe",
+  layout = function(rows, ctx)
+    local body = maki.ui.buf({ scratch = true })
+    body:line("ok")
+    return { { kind = "group", id = "safe", first = rows[1].index, last = rows[1].index, body = body } }
+  end,
+})
+maki.api.create_autocmd("Probe", { callback = function()
+  maki.ui.flash("probe done")
+end })
+"#;
 
     fn new_host() -> PluginHost {
         PluginHost::new(Arc::new(ToolRegistry::new())).unwrap()
@@ -929,6 +1002,7 @@ mod tests {
             [TranscriptViewInfo {
                 name: Arc::from(full.as_str()),
                 incremental: true,
+                redacted: false,
             }]
         );
         let loaded_generation = published.generation;
@@ -1191,7 +1265,7 @@ mod tests {
             command: Some("ls".into()),
             path: Some("/tmp".into()),
             diff: Some((1, 2)),
-            instructions: vec!["AGENTS.md".into()],
+            instructions: Arc::from([Arc::from("AGENTS.md")]),
             lines: Some(3),
             progress_update: true,
             ..TranscriptRow::default()
@@ -1290,6 +1364,93 @@ mod tests {
     }
 
     #[test]
+    fn repeated_reads_reuse_materialized_row_tables() {
+        let lua = Lua::new();
+        let rows = Arc::new(vec![row(1, RowKind::Tool), row(2, RowKind::Thinking)]);
+        let table = rows_table(&lua, Arc::clone(&rows), false).unwrap();
+        let same: bool = lua
+            .load("local rows = ...; local first = rows[1]; return rawequal(first, rows[1])")
+            .call(&table)
+            .unwrap();
+        assert!(same, "repeated reads rebuilt the row table");
+        let cached: bool = lua
+            .load("local rows = ...; return rawequal(rawget(rows, 1), rows[1])")
+            .call(&table)
+            .unwrap();
+        assert!(cached, "the materialized row table was not cached");
+
+        let first_row: Table = lua
+            .load("local rows = ...; return rows[1]")
+            .call(&table)
+            .unwrap();
+        let fresh = rows_table(&lua, rows, false).unwrap();
+        let shared: bool = lua
+            .load("local first, fresh = ...; return rawequal(first, fresh[1])")
+            .call((first_row, fresh))
+            .unwrap();
+        assert!(!shared, "a fresh layout call reused an earlier row table");
+    }
+
+    #[test]
+    fn tail_only_access_stays_lazy_and_grows_with_touched_rows() {
+        let lua = Lua::new();
+        let rows = Arc::new(vec![
+            row(1, RowKind::User),
+            row(2, RowKind::Assistant),
+            row(3, RowKind::Tool),
+        ]);
+        let table = rows_table(&lua, rows, false).unwrap();
+        let tail: bool = lua
+            .load("local rows = ...; local last = rows[3]; return rawget(rows, 1) == nil and rawget(rows, 2) == nil and rawget(rows, 3) ~= nil")
+            .call(&table)
+            .unwrap();
+        assert!(tail, "reading the tail materialized earlier rows");
+        let middle: bool = lua
+            .load("local rows = ...; local row = rows[2]; return rawget(rows, 1) == nil and rawget(rows, 2) ~= nil and rawget(rows, 3) ~= nil")
+            .call(&table)
+            .unwrap();
+        assert!(middle);
+        let len: usize = lua
+            .load("local rows = ...; return #rows")
+            .call(table)
+            .unwrap();
+        assert_eq!(len, 3);
+    }
+
+    #[test]
+    fn a_spinning_layout_is_interrupted_and_queued_requests_run() {
+        let mut host = new_host();
+        let mut ui = host.take_ui_action_rx().unwrap();
+        host.load_source(SPIN_VIEW_PLUGIN, SPINNING_SOURCE).unwrap();
+        let spin_rx = host.event_handle().request_transcript_layout(
+            ctx_for(SPIN_VIEW, 1),
+            Arc::new(vec![row(1, RowKind::Tool)]),
+        );
+        let Some(UiAction::Flash(started)) = wait_next(&mut ui, REQUEST_TIMEOUT) else {
+            panic!("the spinning layout never started");
+        };
+        assert_eq!(started, SPIN_STARTED);
+
+        fire_autocmd(&host.event_handle(), "Probe", serde_json::Value::Null);
+        let safe_rx = host.event_handle().request_transcript_layout(
+            ctx_for(SAFE_VIEW, 1),
+            Arc::new(vec![row(1, RowKind::Tool)]),
+        );
+
+        let reply = wait_reply(spin_rx, REQUEST_TIMEOUT).expect(NO_REPLY);
+        assert_eq!(
+            reply,
+            TranscriptLayoutReply::Failed(TIMED_OUT_ERR.replace("{view}", SPIN_VIEW))
+        );
+        let safe = wait_reply(safe_rx, REQUEST_TIMEOUT).expect(NO_REPLY);
+        assert_eq!(only_group(safe).body.text(), "ok");
+        let Some(UiAction::Flash(done)) = wait_next(&mut ui, REQUEST_TIMEOUT) else {
+            panic!("the queued autocmd never ran");
+        };
+        assert_eq!(done, PROBE_DONE);
+    }
+
+    #[test]
     fn row_metadata_is_exposed_and_content_fields_are_redacted() {
         let lua = Lua::new();
         let row = TranscriptRow {
@@ -1305,7 +1466,7 @@ mod tests {
             path: Some("/tmp".into()),
             diff: Some((1, 2)),
             lines: Some(3),
-            instructions: vec!["AGENTS.md".into()],
+            instructions: Arc::from([Arc::from("AGENTS.md")]),
             usage: Some("1k".into()),
             timestamp: Some("12:00".into()),
             task_end: Some("done"),
