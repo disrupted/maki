@@ -17,7 +17,7 @@ use std::mem;
 use std::ops::Range;
 use std::time::Duration;
 
-pub(crate) const GUTTER_COLS: u16 = 2;
+pub(crate) const GUTTER_COLS: u16 = maki_config::GUTTER_COLS;
 const INST_SUFFIX: &str = "__inst";
 const ELAPSED_STEP: Duration = Duration::from_secs(1);
 

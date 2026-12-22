@@ -892,6 +892,44 @@ fn configured_labels_replace_the_defaults(user: &str, assistant: &str) {
     assert_eq!(panel.segment_search_texts()[0], expected[0]);
 }
 
+fn gutter_panel() -> MessagesPanel {
+    let config = UiConfig {
+        message_layout: MessageLayout::Gutter,
+        user_label: String::new(),
+        assistant_label: "◆ ".into(),
+        ..UiConfig::default()
+    };
+    MessagesPanel::new(config, EventHandle::disconnected_for_test())
+}
+
+#[test_case(DisplayRole::User, "  alpha" ; "user_without_label")]
+#[test_case(DisplayRole::Assistant, "◆ alpha" ; "assistant")]
+#[test_case(DisplayRole::Thinking, "  thinking> alpha" ; "thinking")]
+#[test_case(DisplayRole::Error, "  alpha" ; "error")]
+#[test_case(DisplayRole::Notice, "  alpha" ; "notice")]
+fn gutter_layout_indents_every_row(role: DisplayRole, first: &str) {
+    let mut panel = gutter_panel();
+    panel.push(DisplayMessage::new(role, LONG_PROSE.into()));
+    let rows = screen_rows(&mut panel);
+    assert!(rows.len() > 1, "prose must wrap: {rows:?}");
+    assert!(rows[0].starts_with(first), "{rows:?}");
+    for row in &rows[1..] {
+        let body = row.strip_prefix("  ").expect("blank gutter");
+        assert!(!body.starts_with(' '), "{rows:?}");
+    }
+}
+
+#[test_case(LONG_PROSE ; "prose")]
+#[test_case("```rust\nfn main() {}\n```" ; "code_block_first")]
+fn gutter_layout_streams_like_the_flushed_message(text: &str) {
+    let mut panel = gutter_panel();
+    panel.streaming_text.set_buffer(text);
+    let streaming = screen_rows(&mut panel);
+    assert!(streaming[0].starts_with("◆ "), "{streaming:?}");
+    panel.flush();
+    assert_eq!(screen_rows(&mut panel), streaming);
+}
+
 #[test]
 fn annotate_tool_sets_annotation() {
     let mut panel = panel_with_tools(&[("t1", "task"), ("t2", "bash")]);

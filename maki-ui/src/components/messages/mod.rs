@@ -32,7 +32,7 @@ use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme;
 use crate::update;
-use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
+use maki_config::{ClockFormat, MessageLayout, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -185,7 +185,7 @@ impl MessagesPanel {
                 ms,
             ),
             streaming_text: StreamingContent::new(
-                Arc::clone(&labels.assistant),
+                labels.assistant_prefix(),
                 assistant.text_style,
                 assistant.label_style(),
                 ms,
@@ -1361,7 +1361,7 @@ impl MessagesPanel {
                 thinking.label_style(),
             );
             self.streaming_text.set_style(
-                Arc::clone(&self.labels.assistant),
+                self.labels.assistant_prefix(),
                 assistant.text_style,
                 assistant.label_style(),
             );
@@ -1466,6 +1466,11 @@ impl MessagesPanel {
     fn rebuild_live_segments(&mut self, width: u16) {
         self.live_start = self.cache.len();
         self.push_uncovered_messages();
+        let thinking_gutter = self.labels.gutter("", &thinking_style());
+        let text_gutter = self
+            .labels
+            .gutter(&self.labels.assistant, &assistant_style());
+        let width = message_body_width(text_gutter.as_ref(), width);
         if !self.streaming_thinking.is_empty() && self.live_thinking_rows_shown() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
@@ -1480,11 +1485,11 @@ impl MessagesPanel {
             let drawn_collapsed = collapsed.is_some();
             let lines =
                 collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
-            self.push_live_segment(lines, drawn_collapsed);
+            self.push_live_segment(lines, drawn_collapsed, thinking_gutter);
         }
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.render_lines(width).to_vec();
-            self.push_live_segment(lines, false);
+            self.push_live_segment(lines, false, text_gutter);
         }
     }
 
@@ -1514,9 +1519,15 @@ impl MessagesPanel {
         !self.streaming_thinking.is_empty() && !self.live_thinking_rows_shown()
     }
 
-    fn push_live_segment(&mut self, lines: Vec<Line<'static>>, collapsed: bool) {
+    fn push_live_segment(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        collapsed: bool,
+        gutter: Option<Span<'static>>,
+    ) {
         self.cache.push_spacer_if_needed();
         let mut seg = Segment::with_lines(lines, None);
+        seg.gutter = gutter;
         seg.truncation.output = collapsed;
         self.cache.push(seg);
     }
@@ -2497,15 +2508,46 @@ fn plugin_item_style(status: ChatItemStatus) -> RoleStyle {
     }
 }
 
-/// A plan message draws its own rule and path instead of the role label.
-fn message_label<'a>(msg: &DisplayMessage, style: &RoleStyle, labels: &'a RoleLabels) -> &'a str {
+/// The label's text and whether the gutter draws it. A plan message draws its
+/// own rule and path instead of the role label.
+fn message_label<'a>(
+    msg: &DisplayMessage,
+    style: &RoleStyle,
+    labels: &'a RoleLabels,
+) -> (&'a str, bool) {
     if msg.plan_path.is_some() {
-        return "";
+        return ("", false);
     }
+    let in_gutter = labels.layout == MessageLayout::Gutter;
     match msg.role {
-        DisplayRole::User => &labels.user,
-        DisplayRole::Assistant => &labels.assistant,
-        _ => style.label,
+        DisplayRole::User => (&labels.user, in_gutter),
+        DisplayRole::Assistant => (&labels.assistant, in_gutter),
+        _ => (style.label, false),
+    }
+}
+
+/// A finished task's outcome dot, or what the layout puts beside the text. Plan
+/// rules span the full width, so a plan gets no gutter.
+fn message_gutter(
+    msg: &DisplayMessage,
+    style: &RoleStyle,
+    labels: &RoleLabels,
+) -> Option<Span<'static>> {
+    if let Some(end) = msg.task_end {
+        return Some(outcome_glyph(end));
+    }
+    if msg.plan_path.is_some() {
+        return None;
+    }
+    let (label, in_gutter) = message_label(msg, style, labels);
+    labels.gutter(if in_gutter { label } else { "" }, style)
+}
+
+fn message_body_width(gutter: Option<&Span<'static>>, width: u16) -> u16 {
+    if gutter.is_some() {
+        body_width(width)
+    } else {
+        width
     }
 }
 
@@ -2533,7 +2575,7 @@ fn message_search_text(msg: &DisplayMessage, labels: &RoleLabels) -> String {
         return format!("{}{}", item.name, msg.text);
     }
     let style = message_style(&msg.role);
-    format!("{}{}", message_label(msg, &style, labels), msg.text)
+    format!("{}{}", message_label(msg, &style, labels).0, msg.text)
 }
 
 struct MessageView {
@@ -2543,8 +2585,7 @@ struct MessageView {
     collapsed: bool,
 }
 
-/// A non-Tool message's lines. Prose sits flush left; only a finished task's
-/// notice keeps a gutter, for its outcome dot.
+/// A non-Tool message's lines, with the gutter they sit behind, if any.
 fn message_view(
     msg: &DisplayMessage,
     labels: &RoleLabels,
@@ -2552,12 +2593,8 @@ fn message_view(
     width: u16,
 ) -> MessageView {
     let style = message_style(&msg.role);
-    let gutter = msg.task_end.map(outcome_glyph);
-    let body = if gutter.is_some() {
-        body_width(width)
-    } else {
-        width
-    };
+    let gutter = message_gutter(msg, &style, labels);
+    let body = message_body_width(gutter.as_ref(), width);
     if let DisplayRole::PluginItem(item) = &msg.role {
         let label = format!("{}  ", item.name);
         return MessageView {
@@ -2646,7 +2683,10 @@ fn build_message_lines(
     body: u16,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let prefix = message_label(msg, style, labels);
+    let prefix = match message_label(msg, style, labels) {
+        (_, true) => "",
+        (label, false) => label,
+    };
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
         ""
     } else {

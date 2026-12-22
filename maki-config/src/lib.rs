@@ -17,6 +17,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::VariantArray;
 use thiserror::Error;
 use tracing::warn;
+use unicode_width::UnicodeWidthStr;
 
 pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
@@ -64,6 +65,10 @@ pub const DEFAULT_MAX_INPUT_LINES: u32 = 20;
 pub const DEFAULT_THINKING_LINES: usize = 3;
 pub const DEFAULT_USER_LABEL: &str = "you> ";
 pub const DEFAULT_ASSISTANT_LABEL: &str = "maki> ";
+pub const DEFAULT_USER_MARKER: &str = "❯ ";
+pub const DEFAULT_ASSISTANT_MARKER: &str = "";
+/// Columns left of tool output and, with [`MessageLayout::Gutter`], of messages.
+pub const GUTTER_COLS: u16 = 2;
 const NEVER_COLLAPSE_THINKING: i64 = -1;
 const THINKING_LINES_RANGE: &str =
     "thinking_lines must be -1 (never collapse), 0 (header only) or a row count";
@@ -481,6 +486,11 @@ pub enum ConfigError {
     #[error("invalid config: always_thinking: {0}")]
     Thinking(#[from] ThinkingParseError),
     #[error(
+        "invalid config: ui.{field} = \"{label}\" is wider than {GUTTER_COLS} columns, \
+         which ui.message_layout = \"gutter\" has no room for"
+    )]
+    LabelTooWide { field: &'static str, label: String },
+    #[error(
         "invalid config: plugins.{plugin}: no bundled plugin or installed \
          package is named \"{plugin}\" (available: {valid})"
     )]
@@ -747,6 +757,7 @@ pub struct UiFileConfig {
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     pub transcript_view: Option<String>,
+    pub message_layout: Option<MessageLayout>,
     pub user_label: Option<String>,
     pub assistant_label: Option<String>,
     #[merge(nested_option)]
@@ -1288,6 +1299,16 @@ pub enum ClockFormat {
     System,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageLayout {
+    /// The label opens the first line and the text wraps to the left edge.
+    #[default]
+    Inline,
+    /// The label sits in the gutter and the text lines up with tool output.
+    Gutter,
+}
+
 #[derive(Debug, Clone, ConfigSection)]
 #[config(section = "ui")]
 pub struct UiConfig {
@@ -1354,10 +1375,18 @@ pub struct UiConfig {
     pub transcript_view: String,
 
     #[config(
+        default = MessageLayout::Inline,
+        ty = "String",
+        default_doc = "inline",
+        desc = "Where message labels go: \"inline\" puts them in the text, \"gutter\" beside it, so every line stays indented like tool output"
+    )]
+    pub message_layout: MessageLayout,
+
+    #[config(
         default = DEFAULT_USER_LABEL.to_owned(),
         ty = "String",
         default_doc = "you> ",
-        desc = "Text before your messages. Empty shows none"
+        desc = "Text before your messages. Empty shows none. With the gutter layout at most 2 columns wide, default `❯ `"
     )]
     pub user_label: String,
 
@@ -1365,7 +1394,7 @@ pub struct UiConfig {
         default = DEFAULT_ASSISTANT_LABEL.to_owned(),
         ty = "String",
         default_doc = "maki> ",
-        desc = "Text before the model's messages. Empty shows none"
+        desc = "Text before the model's messages. Empty shows none. With the gutter layout at most 2 columns wide, default empty"
     )]
     pub assistant_label: String,
 
@@ -1381,7 +1410,30 @@ impl UiConfig {
         Duration::from_millis(self.flash_duration_ms)
     }
 
+    fn validate_labels(&self) -> Result<(), ConfigError> {
+        if self.message_layout == MessageLayout::Inline {
+            return Ok(());
+        }
+        for (field, label) in [
+            ("user_label", &self.user_label),
+            ("assistant_label", &self.assistant_label),
+        ] {
+            if label.width() > usize::from(GUTTER_COLS) {
+                return Err(ConfigError::LabelTooWide {
+                    field,
+                    label: label.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn from_file(f: UiFileConfig) -> Self {
+        let message_layout = f.message_layout.unwrap_or_default();
+        let (user_label, assistant_label) = match message_layout {
+            MessageLayout::Inline => (DEFAULT_USER_LABEL, DEFAULT_ASSISTANT_LABEL),
+            MessageLayout::Gutter => (DEFAULT_USER_MARKER, DEFAULT_ASSISTANT_MARKER),
+        };
         Self {
             splash_animation: f.splash_animation.unwrap_or(true),
             scrollbar: f.scrollbar.unwrap_or(true),
@@ -1399,12 +1451,11 @@ impl UiConfig {
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
             clock_format: f.clock_format.unwrap_or_default(),
             transcript_view: f.transcript_view.unwrap_or_default(),
-            user_label: f
-                .user_label
-                .unwrap_or_else(|| DEFAULT_USER_LABEL.to_owned()),
+            message_layout,
+            user_label: f.user_label.unwrap_or_else(|| user_label.to_owned()),
             assistant_label: f
                 .assistant_label
-                .unwrap_or_else(|| DEFAULT_ASSISTANT_LABEL.to_owned()),
+                .unwrap_or_else(|| assistant_label.to_owned()),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
         }
@@ -2288,6 +2339,7 @@ impl PluginsConfig {
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.ui.validate()?;
+        self.ui.validate_labels()?;
         self.agent.validate()?;
         self.provider.validate()?;
         self.storage.validate()?;
@@ -4619,11 +4671,27 @@ mod tests {
     #[test_case("", DEFAULT_USER_LABEL, DEFAULT_ASSISTANT_LABEL ; "defaults")]
     #[test_case("user_label = \"\"\nassistant_label = \"\"", "", "" ; "empty_is_kept")]
     #[test_case("user_label = \"❯ \"", "❯ ", DEFAULT_ASSISTANT_LABEL ; "one_set")]
+    #[test_case("message_layout = \"gutter\"", DEFAULT_USER_MARKER, DEFAULT_ASSISTANT_MARKER ; "gutter_defaults")]
     fn message_labels(ui: &str, user: &str, assistant: &str) {
         let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();
         let ui = raw.into_config(&[]).unwrap().ui;
         assert_eq!(ui.user_label, user);
         assert_eq!(ui.assistant_label, assistant);
+    }
+
+    #[test_case("user_label = \"wide> \"", None ; "inline_takes_any_width")]
+    #[test_case("message_layout = \"gutter\"", None ; "gutter_defaults_fit")]
+    #[test_case("message_layout = \"gutter\"\nuser_label = \"\"\nassistant_label = \"界\"", None ; "wide_char_fits")]
+    #[test_case("message_layout = \"gutter\"\nuser_label = \"you\"", Some("user_label") ; "user_too_wide")]
+    #[test_case("message_layout = \"gutter\"\nassistant_label = \"界 \"", Some("assistant_label") ; "wide_char_too_wide")]
+    fn gutter_labels_must_fit(ui: &str, rejected: Option<&str>) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();
+        let result = raw.into_config(&[]).unwrap().validate();
+        let field = result.err().map(|err| match err {
+            ConfigError::LabelTooWide { field, .. } => field,
+            other => panic!("unexpected error: {other}"),
+        });
+        assert_eq!(field, rejected);
     }
 
     #[test_case("", "" ; "defaults_to_empty")]

@@ -6,7 +6,8 @@ use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
 use maki_config::{
-    ClockFormat, DEFAULT_ASSISTANT_LABEL, DEFAULT_USER_LABEL, ToolOutputLines, UiConfig,
+    ClockFormat, DEFAULT_ASSISTANT_LABEL, DEFAULT_USER_LABEL, MessageLayout, ToolOutputLines,
+    UiConfig,
 };
 use maki_providers::format_elapsed;
 
@@ -75,13 +76,32 @@ impl RoleStyle {
 
 /// The configured labels, which replace the defaults in [`RoleStyle`].
 pub struct RoleLabels {
+    pub layout: MessageLayout,
     pub user: Arc<str>,
     pub assistant: Arc<str>,
+}
+
+impl RoleLabels {
+    /// The label as the text's prefix, empty when the gutter draws it.
+    pub fn assistant_prefix(&self) -> Arc<str> {
+        match self.layout {
+            MessageLayout::Inline => Arc::clone(&self.assistant),
+            MessageLayout::Gutter => "".into(),
+        }
+    }
+
+    pub fn gutter(&self, marker: &str, style: &RoleStyle) -> Option<Span<'static>> {
+        match self.layout {
+            MessageLayout::Inline => None,
+            MessageLayout::Gutter => Some(Span::styled(marker.to_owned(), style.label_style())),
+        }
+    }
 }
 
 impl From<&UiConfig> for RoleLabels {
     fn from(ui: &UiConfig) -> Self {
         Self {
+            layout: ui.message_layout,
             user: ui.user_label.as_str().into(),
             assistant: ui.assistant_label.as_str().into(),
         }
