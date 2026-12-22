@@ -501,19 +501,28 @@ pub fn render_tool_content(
             code_lines.len(),
             limits.output,
         ),
+        Some(ToolOutput::Diff { before, after, .. }) if limits.output == 0 => {
+            (Vec::new(), before != after)
+        }
         Some(ToolOutput::Diff {
             path,
             before,
             after,
             ..
-        }) => (
-            render_diff(
+        }) => {
+            let mut diff = render_diff(
                 highlight.then(|| maki_highlight::syntax_for_path(path)),
                 before,
                 after,
-            ),
-            false,
-        ),
+            );
+            let hidden = diff.len().saturating_sub(limits.output);
+            let truncated = should_truncate(hidden);
+            if truncated {
+                diff.truncate(limits.output);
+                diff.push(truncation_line(hidden));
+            }
+            (diff, truncated)
+        }
         Some(ToolOutput::GrepResult { entries }) => {
             render_grep_results(entries, limits.output, highlight)
         }
@@ -764,6 +773,25 @@ diff_new_sign = { fg = "new_sign" }
 diff_old_line_nr = { fg = "old_nr" }
 diff_new_line_nr = { fg = "new_nr" }
 "##;
+
+    #[test_case(0, 0, true ; "header_only")]
+    #[test_case(2, 3, true ; "cut_with_a_notice")]
+    #[test_case(usize::MAX, 6, false ; "expanded")]
+    fn a_diff_follows_the_output_limit(limit: usize, expected_lines: usize, truncated: bool) {
+        let output = ToolOutput::Diff {
+            path: "a.txt".into(),
+            before: "1\n2\n3\n".into(),
+            after: "4\n5\n6\n".into(),
+            summary: String::new(),
+        };
+        let limits = RenderLimits {
+            script: 0,
+            output: limit,
+        };
+        let content = render_tool_content(None, Some(&output), false, limits);
+        assert_eq!(content.lines.len(), expected_lines);
+        assert_eq!(content.truncation.output, truncated);
+    }
 
     #[test]
     fn render_diff_wires_dedicated_sign_and_line_nr_styles() {

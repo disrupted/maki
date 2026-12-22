@@ -377,11 +377,12 @@ fn restore_header_fn_may_await_async_apis() {
     );
 }
 
-/// Standalone edit diffs never truncate (Rust hardcodes it), so batch
-/// children must match: whole diff, `-` lines numbered by finding the new
-/// text in the edited file, `+` lines with a blank gutter.
+/// A diff folds at the `write` limit like the standalone one Rust draws. Open,
+/// `-` lines are numbered by finding the new text in the edited file and `+`
+/// lines have a blank gutter.
 #[test]
-fn multiedit_batch_child_shows_full_numbered_diff() {
+fn multiedit_batch_child_expands_to_a_numbered_diff() {
+    const DIFF_ROW: usize = 3;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.rs");
     std::fs::write(&path, "top\nzzz\nn1\nn2\nn3\nn4\nn5\nbottom\n").unwrap();
@@ -394,14 +395,32 @@ fn multiedit_batch_child_shows_full_numbered_diff() {
     let state = json!({ "children": [
         { "tool": "multiedit", "status": "success", "output": "applied 1 edit" },
     ]});
-    let r = restore(&host, "batch", input, "whatever", Some(state), Vec::new());
+    let folded = restore(
+        &host,
+        "batch",
+        input.clone(),
+        "whatever",
+        Some(state.clone()),
+        Vec::new(),
+    );
+    assert!(
+        !folded.body.contains("+ n5") && folded.body.contains(EXPAND_HINT),
+        "a diff over the limit folds: {}",
+        folded.body
+    );
 
-    let text = &r.body;
-    // keep = "head" truncation would cut the tail, so the last added line
-    // present plus no collapse notice proves the 10-line diff is whole.
+    let open = restore(
+        &host,
+        "batch",
+        input,
+        "whatever",
+        Some(state),
+        vec![DIFF_ROW],
+    );
+    let text = &open.body;
     assert!(
         text.contains("+ n5") && !text.contains(EXPAND_HINT),
-        "edit diffs must never truncate: {text}"
+        "a click shows the whole diff: {text}"
     );
     assert!(
         text.contains("3 - old1") && text.contains("7 - old5"),
