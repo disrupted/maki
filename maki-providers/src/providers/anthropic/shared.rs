@@ -38,6 +38,17 @@ pub(crate) const LONG_CONTEXT_WINDOW: u32 = 1_000_000;
 
 pub(crate) const DISPLACED_ERROR_PREFIX: &str = "Tool call failed: ";
 const THINKING_TYPE: &str = "thinking";
+const TRACE_DATA_BYTES: usize = 300;
+
+fn block_kind(block: &ContentBlock) -> &'static str {
+    match block {
+        ContentBlock::Text { .. } => "text",
+        ContentBlock::Thinking { .. } => "thinking",
+        ContentBlock::RedactedThinking { .. } => "redacted_thinking",
+        ContentBlock::ToolUse { .. } => "tool_use",
+        _ => "other",
+    }
+}
 
 pub(crate) fn strip_long_context(model_id: &str) -> &str {
     model_id
@@ -446,6 +457,7 @@ pub(super) struct EventParser {
     /// Under `display: "updates"` reasoning comes back empty, so any thinking
     /// text is a progress update.
     progress_updates: bool,
+    trace: Vec<(String, usize)>,
 }
 
 impl EventParser {
@@ -458,6 +470,20 @@ impl EventParser {
             stop_reason: None,
             input_transformations: Vec::new(),
             progress_updates: display == ThinkingDisplay::Updates,
+            trace: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, event_type: &str, data: &str) {
+        let entry = match event_type {
+            "content_block_start" | "message_delta" => {
+                format!("{event_type} {}", &data[..data.floor_char_boundary(TRACE_DATA_BYTES)])
+            }
+            _ => event_type.to_owned(),
+        };
+        match self.trace.last_mut() {
+            Some((last, count)) if *last == entry => *count += 1,
+            _ => self.trace.push((entry, 1)),
         }
     }
 
@@ -467,6 +493,7 @@ impl EventParser {
         data: &str,
         event_tx: &UnboundedSender<ProviderEvent>,
     ) -> Result<ControlFlow<(), ()>, AgentError> {
+        self.record(event_type, data);
         match event_type {
             "message_start" => {
                 if let Ok(ev) = serde_json::from_str::<MessageStartEvent>(data) {
@@ -627,6 +654,20 @@ impl EventParser {
     }
 
     pub fn finish(self) -> StreamResponse {
+        if self.stop_reason == Some(StopReason::ToolUse)
+            && !self
+                .content_blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        {
+            let blocks: Vec<&str> = self.content_blocks.iter().map(block_kind).collect();
+            warn!(
+                ?blocks,
+                trace = ?self.trace,
+                pending_tool_json = self.current_tool_json.len(),
+                "stop_reason tool_use without a tool_use block"
+            );
+        }
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
