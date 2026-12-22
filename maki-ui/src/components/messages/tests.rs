@@ -847,10 +847,12 @@ fn search_text_instruction_segment_indexes_its_own_blocks() {
 #[test_case("    indented\n# not a heading" ; "indentation_and_hash")]
 fn user_message_shows_as_typed(text: &str) {
     let message = DisplayMessage::new(DisplayRole::User, text.into());
-    let rows: Vec<String> = build_message_lines(&message, &user_style(), VIEW_WIDTH, VIEW_WIDTH)
-        .iter()
-        .map(|row| row.to_string())
-        .collect();
+    let labels = RoleLabels::from(&UiConfig::default());
+    let rows: Vec<String> =
+        build_message_lines(&message, &user_style(), &labels, VIEW_WIDTH, VIEW_WIDTH)
+            .iter()
+            .map(|row| row.to_string())
+            .collect();
     assert_eq!(rows.join("\n"), format!("{}{text}", user_style().label));
 }
 
@@ -866,6 +868,28 @@ fn search_text_includes_role_label() {
     assert_eq!(texts[0], "you> hello");
     assert_eq!(texts[2], format!("maki> {md}"));
     assert_eq!(texts[4], "thinking> hmm");
+}
+
+#[test_case("", "" ; "none")]
+#[test_case("❯ ", "agent: " ; "custom")]
+fn configured_labels_replace_the_defaults(user: &str, assistant: &str) {
+    let config = UiConfig {
+        user_label: user.into(),
+        assistant_label: assistant.into(),
+        ..UiConfig::default()
+    };
+    let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
+    panel.streaming_text.set_buffer("world");
+    let expected = [format!("{user}hello"), format!("{assistant}world")];
+    let trimmed = |panel: &mut MessagesPanel| -> Vec<String> {
+        let rows = screen_rows(panel);
+        rows.iter().map(|row| row.trim_end().to_owned()).collect()
+    };
+    assert_eq!(trimmed(&mut panel), expected, "streaming");
+    panel.flush();
+    assert_eq!(trimmed(&mut panel), expected, "flushed");
+    assert_eq!(panel.segment_search_texts()[0], expected[0]);
 }
 
 #[test]

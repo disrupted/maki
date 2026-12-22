@@ -62,6 +62,8 @@ pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
 pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = if cfg!(target_os = "macos") { 1 } else { 3 };
 pub const DEFAULT_MAX_INPUT_LINES: u32 = 20;
 pub const DEFAULT_THINKING_LINES: usize = 3;
+pub const DEFAULT_USER_LABEL: &str = "you> ";
+pub const DEFAULT_ASSISTANT_LABEL: &str = "maki> ";
 const NEVER_COLLAPSE_THINKING: i64 = -1;
 const THINKING_LINES_RANGE: &str =
     "thinking_lines must be -1 (never collapse), 0 (header only) or a row count";
@@ -745,6 +747,8 @@ pub struct UiFileConfig {
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     pub transcript_view: Option<String>,
+    pub user_label: Option<String>,
+    pub assistant_label: Option<String>,
     #[merge(nested_option)]
     pub tool_output_lines: Option<ToolOutputLinesFile>,
     pub max_input_lines: Option<u32>,
@@ -1349,6 +1353,22 @@ pub struct UiConfig {
     )]
     pub transcript_view: String,
 
+    #[config(
+        default = DEFAULT_USER_LABEL.to_owned(),
+        ty = "String",
+        default_doc = "you> ",
+        desc = "Text before your messages. Empty shows none"
+    )]
+    pub user_label: String,
+
+    #[config(
+        default = DEFAULT_ASSISTANT_LABEL.to_owned(),
+        ty = "String",
+        default_doc = "maki> ",
+        desc = "Text before the model's messages. Empty shows none"
+    )]
+    pub assistant_label: String,
+
     #[config(skip, default = "None")]
     pub theme: Option<ThemePair>,
 
@@ -1379,6 +1399,12 @@ impl UiConfig {
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
             clock_format: f.clock_format.unwrap_or_default(),
             transcript_view: f.transcript_view.unwrap_or_default(),
+            user_label: f
+                .user_label
+                .unwrap_or_else(|| DEFAULT_USER_LABEL.to_owned()),
+            assistant_label: f
+                .assistant_label
+                .unwrap_or_else(|| DEFAULT_ASSISTANT_LABEL.to_owned()),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
         }
@@ -4588,6 +4614,16 @@ mod tests {
     fn thinking_lines_rejects_below_minus_one() {
         let err = toml::from_str::<RawConfig>("[ui]\nthinking_lines = -2\n").unwrap_err();
         assert!(err.to_string().contains(THINKING_LINES_RANGE), "got: {err}");
+    }
+
+    #[test_case("", DEFAULT_USER_LABEL, DEFAULT_ASSISTANT_LABEL ; "defaults")]
+    #[test_case("user_label = \"\"\nassistant_label = \"\"", "", "" ; "empty_is_kept")]
+    #[test_case("user_label = \"❯ \"", "❯ ", DEFAULT_ASSISTANT_LABEL ; "one_set")]
+    fn message_labels(ui: &str, user: &str, assistant: &str) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\n{ui}\n")).unwrap();
+        let ui = raw.into_config(&[]).unwrap().ui;
+        assert_eq!(ui.user_label, user);
+        assert_eq!(ui.assistant_label, assistant);
     }
 
     #[test_case("", "" ; "defaults_to_empty")]

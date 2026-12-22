@@ -85,6 +85,8 @@ All fields are optional. Typos in field names cause an error right away.
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
 | `transcript_view` | String | `empty` | - | Active transcript view by full name, like `user.quiet`. Empty or `none` shows every row |
+| `user_label` | String | `you> ` | - | Text before your messages. Empty shows none |
+| `assistant_label` | String | `maki> ` | - | Text before the model's messages. Empty shows none |
 
 ### `ui.theme`
 

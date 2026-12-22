@@ -14,10 +14,10 @@ use self::segment::{Segment, SegmentCache, body_width};
 use self::view::{PendingView, PreparedRows, ViewState};
 
 use super::tool_display::{
-    MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_annotation, append_right_info,
-    assistant_style, build_instructions_lines, build_tool_lines, done_style, error_style,
-    format_timestamp_now, hint_columns, instructions_search_text, notice_style, outcome_glyph,
-    replace_header, search_text_for, thinking_style, truncate_to_header, user_style,
+    MOVABLE_HINT, RenderCtx, RoleLabels, RoleStyle, ToolLines, append_annotation,
+    append_right_info, assistant_style, build_instructions_lines, build_tool_lines, done_style,
+    error_style, format_timestamp_now, hint_columns, instructions_search_text, notice_style,
+    outcome_glyph, replace_header, search_text_for, thinking_style, truncate_to_header, user_style,
 };
 use super::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER,
@@ -152,6 +152,7 @@ pub struct MessagesPanel {
     /// call nobody scrolls to is never copied.
     pending_restores: HashSet<String>,
     thinking_lines: ThinkingLines,
+    labels: RoleLabels,
     /// The reader's click on the live thinking, handed to its message by
     /// [`Self::flush_thinking`].
     live_thinking_expanded: bool,
@@ -173,6 +174,7 @@ impl MessagesPanel {
     pub fn new(ui_config: UiConfig, lua_event_handle: EventHandle) -> Self {
         let thinking = thinking_style();
         let assistant = assistant_style();
+        let labels = RoleLabels::from(&ui_config);
         let ms = ui_config.typewriter_ms_per_char;
         Self {
             messages: Vec::new(),
@@ -183,7 +185,7 @@ impl MessagesPanel {
                 ms,
             ),
             streaming_text: StreamingContent::new(
-                assistant.label,
+                Arc::clone(&labels.assistant),
                 assistant.text_style,
                 assistant.label_style(),
                 ms,
@@ -220,6 +222,7 @@ impl MessagesPanel {
             restore_event_tx: None,
             pending_restores: HashSet::new(),
             thinking_lines: ui_config.thinking_lines,
+            labels,
             live_thinking_expanded: false,
             clock_format: ui_config.clock_format,
             rebake_requested: HashMap::new(),
@@ -1358,7 +1361,7 @@ impl MessagesPanel {
                 thinking.label_style(),
             );
             self.streaming_text.set_style(
-                assistant.label,
+                Arc::clone(&self.labels.assistant),
                 assistant.text_style,
                 assistant.label_style(),
             );
@@ -1606,7 +1609,7 @@ impl MessagesPanel {
                     None => seg
                         .msg_index
                         .and_then(|i| self.messages.get(i))
-                        .map(message_search_text),
+                        .map(|msg| message_search_text(msg, &self.labels)),
                 }
                 .unwrap_or_default()
             })
@@ -2042,7 +2045,7 @@ impl MessagesPanel {
                 self.upsert_instruction_segment(&id, &blocks);
             }
         } else {
-            let view = message_view(msg, self.thinking_lines, self.viewport_width);
+            let view = message_view(msg, &self.labels, self.thinking_lines, self.viewport_width);
             self.cache.push_spacer_if_needed();
             let mut seg = Segment::with_lines(view.lines, Some(i));
             seg.gutter = view.gutter;
@@ -2322,7 +2325,7 @@ impl MessagesPanel {
         let end = group.end_msg.min(self.messages.len().saturating_sub(1));
         let mut out = String::new();
         for msg in &self.messages[group.start_msg..=end] {
-            out.push_str(&message_and_instruction_text(msg));
+            out.push_str(&message_and_instruction_text(msg, &self.labels));
             out.push('\n');
         }
         out.push_str(&group.summary_text);
@@ -2433,7 +2436,7 @@ impl MessagesPanel {
         let Some(msg) = self.messages.get(msg_idx) else {
             return;
         };
-        let view = message_view(msg, self.thinking_lines, width);
+        let view = message_view(msg, &self.labels, self.thinking_lines, width);
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
@@ -2495,18 +2498,21 @@ fn plugin_item_style(status: ChatItemStatus) -> RoleStyle {
 }
 
 /// A plan message draws its own rule and path instead of the role label.
-fn message_label(msg: &DisplayMessage, style: &RoleStyle) -> &'static str {
+fn message_label<'a>(msg: &DisplayMessage, style: &RoleStyle, labels: &'a RoleLabels) -> &'a str {
     if msg.plan_path.is_some() {
-        ""
-    } else {
-        style.label
+        return "";
+    }
+    match msg.role {
+        DisplayRole::User => &labels.user,
+        DisplayRole::Assistant => &labels.assistant,
+        _ => style.label,
     }
 }
 
-fn message_and_instruction_text(msg: &DisplayMessage) -> String {
+fn message_and_instruction_text(msg: &DisplayMessage, labels: &RoleLabels) -> String {
     let mut text = match &msg.role {
         DisplayRole::Tool(_) => search_text_for(msg),
-        _ => message_search_text(msg),
+        _ => message_search_text(msg, labels),
     };
     if let Some(blocks) = msg
         .tool_output
@@ -2522,12 +2528,12 @@ fn message_and_instruction_text(msg: &DisplayMessage) -> String {
 /// Starts with the label the reader sees, so a query for "you>" or
 /// "thinking>" lands on it too. Collapsed thinking draws its header from the
 /// same label, so it needs no case of its own.
-fn message_search_text(msg: &DisplayMessage) -> String {
+fn message_search_text(msg: &DisplayMessage, labels: &RoleLabels) -> String {
     if let DisplayRole::PluginItem(item) = &msg.role {
         return format!("{}{}", item.name, msg.text);
     }
     let style = message_style(&msg.role);
-    format!("{}{}", message_label(msg, &style), msg.text)
+    format!("{}{}", message_label(msg, &style, labels), msg.text)
 }
 
 struct MessageView {
@@ -2539,7 +2545,12 @@ struct MessageView {
 
 /// A non-Tool message's lines. Prose sits flush left; only a finished task's
 /// notice keeps a gutter, for its outcome dot.
-fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> MessageView {
+fn message_view(
+    msg: &DisplayMessage,
+    labels: &RoleLabels,
+    mode: ThinkingLines,
+    width: u16,
+) -> MessageView {
     let style = message_style(&msg.role);
     let gutter = msg.task_end.map(outcome_glyph);
     let body = if gutter.is_some() {
@@ -2574,7 +2585,7 @@ fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> Messag
             collapsed: true,
         };
     }
-    let mut lines = build_message_lines(msg, &style, body, width);
+    let mut lines = build_message_lines(msg, &style, labels, body, width);
     if matches!(msg.role, DisplayRole::Notice)
         && let Some(detail) = &msg.detail
     {
@@ -2631,10 +2642,11 @@ fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> impl Iterator<Item 
 fn build_message_lines(
     msg: &DisplayMessage,
     style: &RoleStyle,
+    labels: &RoleLabels,
     body: u16,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let prefix = message_label(msg, style);
+    let prefix = message_label(msg, style, labels);
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
         ""
     } else {

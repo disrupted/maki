@@ -5,7 +5,9 @@ use crate::animation::spinner_str;
 use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
-use maki_config::{ClockFormat, ToolOutputLines};
+use maki_config::{
+    ClockFormat, DEFAULT_ASSISTANT_LABEL, DEFAULT_USER_LABEL, ToolOutputLines, UiConfig,
+};
 use maki_providers::format_elapsed;
 
 use std::borrow::Cow;
@@ -46,8 +48,6 @@ const BACKGROUND_FAILED_LABEL: &str = "failed";
 const BACKGROUND_CANCELLED_LABEL: &str = "cancelled";
 const BACKGROUND_LOST_LABEL: &str = "lost";
 const RIGHT_INFO_GAP: &str = "  ";
-const ASSISTANT_LABEL: &str = "maki> ";
-const USER_LABEL: &str = "you> ";
 const THINKING_LABEL: &str = "thinking> ";
 pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
@@ -73,10 +73,25 @@ impl RoleStyle {
     }
 }
 
+/// The configured labels, which replace the defaults in [`RoleStyle`].
+pub struct RoleLabels {
+    pub user: Arc<str>,
+    pub assistant: Arc<str>,
+}
+
+impl From<&UiConfig> for RoleLabels {
+    fn from(ui: &UiConfig) -> Self {
+        Self {
+            user: ui.user_label.as_str().into(),
+            assistant: ui.assistant_label.as_str().into(),
+        }
+    }
+}
+
 pub fn assistant_style() -> RoleStyle {
     RoleStyle {
         accent: theme::current().assistant_prefix,
-        label: ASSISTANT_LABEL,
+        label: DEFAULT_ASSISTANT_LABEL,
         text_style: theme::current().assistant,
         use_markdown: true,
         max_line_bytes: None,
@@ -86,7 +101,7 @@ pub fn assistant_style() -> RoleStyle {
 pub fn user_style() -> RoleStyle {
     RoleStyle {
         accent: theme::current().user,
-        label: USER_LABEL,
+        label: DEFAULT_USER_LABEL,
         text_style: theme::current().user_text,
         use_markdown: false,
         max_line_bytes: None,
