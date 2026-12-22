@@ -4123,6 +4123,30 @@ maki.api.register_transcript_view({
     }
 
     #[test]
+    fn flushed_text_stays_on_screen_until_the_layout_arrives() {
+        let mut panel = view_panel();
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        apply(&mut panel, vec![message_item(1)], 0);
+
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            SECOND_MESSAGE.into(),
+        ));
+        for _ in 0..2 {
+            let text = view_text(&mut panel);
+            assert_eq!(text.matches(SECOND_MESSAGE).count(), 1, "{text}");
+        }
+
+        apply(&mut panel, vec![message_item(1), message_item(2)], 0);
+        let text = view_text(&mut panel);
+        assert_eq!(text.matches(SECOND_MESSAGE).count(), 1, "{text}");
+    }
+
+    #[test]
     fn a_non_incremental_view_requests_full_rows_on_append() {
         let (handle, probe) = maki_lua::test_support::probed_event_handle();
         let mut panel = MessagesPanel::new(UiConfig::default(), handle);
