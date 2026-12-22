@@ -20,7 +20,7 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -294,6 +294,16 @@ fn a_flush_leaves_one_copy_of_the_text() {
     let text = buffer_text(&terminal);
 
     assert_eq!(text.matches(STREAMED).count(), 1, "{text}");
+}
+
+#[test]
+fn progress_update_marks_its_row() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.progress_update("checking".into());
+
+    assert_eq!(panel.messages[0].role, DisplayRole::Assistant);
+    assert_eq!(panel.messages[0].text, "checking");
+    assert!(panel.messages[0].progress_update);
 }
 
 #[test]
@@ -2979,11 +2989,20 @@ fn row_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> u16 {
 fn style_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> Style {
     let buf = terminal.backend().buffer();
     let y = row_of(terminal, text);
-    let row: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
-        .collect();
-    let col = row.find(text).expect("row_of found the text");
-    buf.cell((col as u16, y)).unwrap().style()
+    let mut row = String::new();
+    let mut starts = Vec::with_capacity(usize::from(buf.area.width));
+    for x in 0..buf.area.width {
+        starts.push((row.len(), x));
+        row.push_str(buf.cell((x, y)).unwrap().symbol());
+    }
+    let byte = row.find(text).expect("row_of found the text");
+    let col = starts
+        .iter()
+        .rev()
+        .find(|(start, _)| *start <= byte)
+        .unwrap()
+        .1;
+    buf.cell((col, y)).unwrap().style()
 }
 
 const USER_BG_THEME: &str = r##"
@@ -3668,4 +3687,1498 @@ fn reveal_types_while_running_and_stops_once_done() {
 
     panel.tool_done(done(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+fn segment_text(panel: &MessagesPanel, seg: usize) -> String {
+    panel
+        .cache
+        .get(seg)
+        .expect("segment missing")
+        .lines()
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn click_row(panel: &mut MessagesPanel, row: u16) -> ClickOutcome {
+    panel.handle_click(row, 0, Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT))
+}
+
+fn click_segment(panel: &mut MessagesPanel, seg: usize) -> ClickOutcome {
+    render(panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let row = seg_start_row(panel, seg);
+    let scroll = seg_start_row(panel, panel.scroll.seg) + u32::from(panel.scroll.row);
+    click_row(
+        panel,
+        u16::try_from(row - scroll).expect("segment must be on screen"),
+    )
+}
+
+/// A transcript view's items drive the segment cache, expansion, search,
+/// scroll, live thinking and theme behavior.
+mod view_mode {
+    use std::sync::Arc;
+
+    use maki_lua::{PluginHost, RowKind, TranscriptGroup, TranscriptItem, TranscriptLayoutReply};
+    use tokio::sync::oneshot;
+
+    use super::super::view::PendingView;
+    use super::*;
+
+    const VIEW: &str = "test.view";
+    const VIEW_PLUGIN: &str = "viewtest";
+    const GROUPED_VIEW: &str = "viewtest.grouped";
+    const MISSING_VIEW: &str = "user.missing";
+    const ECHO_VIEW_PLUGIN: &str = "echoview";
+    const ECHO_INCREMENTAL_VIEW: &str = "echoview.echo_incremental";
+    const ECHO_FULL_VIEW: &str = "echoview.echo_full";
+    const STATUS_VIEW_PLUGIN: &str = "statusview";
+    const STATUS_VIEW: &str = "statusview.status";
+    const LAYOUT_FAILURE: &str = "layout failed";
+    const REPORTED_FAILURE: &str = "transcript view 'test.view' failed: boom";
+    const LAYOUT_TIMEOUT: Duration = Duration::from_secs(10);
+    const LAYOUT_TIMED_OUT: &str = "the view layout timed out";
+    const LAYOUT_DROPPED: &str = "the layout reply was dropped";
+    const LAYOUT_REQUEST: &str = "a layout request";
+    const SELECTED_MESSAGE: &str = "hello";
+    const SECOND_MESSAGE: &str = "two";
+    const LIVE_THOUGHT: &str = "thinking about it";
+    const ECHO_TASK_ID: &str = "task-7";
+    const SUMMARY: &str = "2 tools";
+    const GUTTER: &str = "● ";
+    const HIDDEN_NEEDLE: &str = "hidden-needle";
+    const EXPANDED_SUMMARY: &str = "summary-only-needle";
+    const STATUS_RUNNING: &str = "in_progress";
+    const STATUS_DONE: &str = "success";
+    const THEME_ONE: &str = r##"
+[palette]
+background = "#000000"
+success = "#112233"
+[ui]
+tool_success = { fg = "success" }
+"##;
+    const THEME_TWO: &str = r##"
+[palette]
+background = "#000000"
+success = "#445566"
+[ui]
+tool_success = { fg = "success" }
+"##;
+    const THEME_SUCCESS_ONE: Color = Color::Rgb(0x11, 0x22, 0x33);
+    const THEME_SUCCESS_TWO: Color = Color::Rgb(0x44, 0x55, 0x66);
+    const GROUPED_VIEW_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "grouped",
+  layout = function(rows)
+    local items, first, last = {}, nil, nil
+    local function flush()
+      if not first then
+        return
+      end
+      local body = maki.ui.buf({ scratch = true })
+      body:line((last - first + 1) .. " tools")
+      items[#items + 1] = {
+        kind = "group",
+        id = "run:" .. first,
+        first = first,
+        last = last,
+        body = body,
+        gutter = { text = "●", style = "tool_success" },
+      }
+      first, last = nil, nil
+    end
+    for i = 1, #rows do
+      local row = rows[i]
+      if row.kind == "tool" then
+        first = first or row.index
+        last = row.index
+      else
+        flush()
+        items[#items + 1] = { kind = "message", index = row.index }
+      end
+    end
+    flush()
+    return items
+  end,
+})
+"#;
+    const ECHO_VIEW_SOURCE: &str = r#"
+local function echo(rows, ctx)
+  local items, first, last = {}, nil, nil
+  local function flush()
+    if not first then
+      return
+    end
+    local body = maki.ui.buf({ scratch = true })
+    body:line(string.format("%s:%d:%d:%d:%s:%s:%s:%s",
+      ctx.reason, ctx.start, #rows, ctx.width,
+      tostring(ctx.live_thinking), tostring(ctx.session_id), tostring(ctx.task_id),
+      tostring(ctx:is_expanded("run:" .. first))))
+    items[#items + 1] = {
+      kind = "group",
+      id = "run:" .. first,
+      first = first,
+      last = last,
+      body = body,
+    }
+    first, last = nil, nil
+  end
+  for i = 1, #rows do
+    local row = rows[i]
+    if row.kind == "tool" then
+      first = first or row.index
+      last = row.index
+    else
+      flush()
+      items[#items + 1] = { kind = "message", index = row.index }
+    end
+  end
+  flush()
+  return items
+end
+maki.api.register_transcript_view({
+  name = "echo_incremental",
+  incremental = true,
+  layout = echo,
+})
+maki.api.register_transcript_view({
+  name = "echo_full",
+  incremental = false,
+  layout = echo,
+})
+"#;
+    const STATUS_VIEW_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "status",
+  layout = function(rows)
+    local body = maki.ui.buf({ scratch = true })
+    for i = 1, #rows do
+      local row = rows[i]
+      if row.kind == "tool" then
+        body:line(row.tool .. ":" .. row.status)
+      end
+    end
+    return { {
+      kind = "group",
+      id = "all:" .. rows[1].index,
+      first = rows[1].index,
+      last = rows[#rows].index,
+      body = body,
+    } }
+  end,
+})
+"#;
+
+    fn new_host() -> PluginHost {
+        PluginHost::new(Arc::new(maki_agent::tools::ToolRegistry::new())).unwrap()
+    }
+
+    fn view_panel() -> MessagesPanel {
+        let mut panel =
+            MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel
+    }
+
+    fn echo_panel(host: &PluginHost, view: &str) -> MessagesPanel {
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(view)), view == ECHO_INCREMENTAL_VIEW, false);
+        panel
+    }
+
+    fn message_item(index: usize) -> TranscriptItem {
+        TranscriptItem::Message { index }
+    }
+
+    fn group_item(id: &str, first: usize, last: usize) -> TranscriptItem {
+        group_with(id, first, last, false, false)
+    }
+
+    fn group_with(
+        id: &str,
+        first: usize,
+        last: usize,
+        live: bool,
+        gutter_spins: bool,
+    ) -> TranscriptItem {
+        TranscriptItem::Group(TranscriptGroup {
+            id: id.into(),
+            first,
+            last,
+            body: BufferSnapshot::plain_text(SUMMARY.into()),
+            gutter: Some(GUTTER.into()),
+            gutter_style: SpanStyle::Named("tool_success".into()),
+            gutter_spins,
+            live,
+        })
+    }
+
+    fn styled_group_item(
+        id: &str,
+        first: usize,
+        last: usize,
+        text: &str,
+        style: &str,
+    ) -> TranscriptItem {
+        TranscriptItem::Group(TranscriptGroup {
+            id: id.into(),
+            first,
+            last,
+            body: BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine {
+                spans: vec![SnapshotSpan {
+                    text: text.into(),
+                    style: SpanStyle::Named(style.into()),
+                }],
+            }])),
+            gutter: Some(GUTTER.into()),
+            gutter_style: SpanStyle::Named("tool_success".into()),
+            gutter_spins: false,
+            live: false,
+        })
+    }
+
+    fn user_and_tool(panel: &mut MessagesPanel) {
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+    }
+
+    fn two_tools(panel: &mut MessagesPanel) {
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        panel.tool_done(ToolDoneEvent {
+            output: Arc::new(ToolOutput::Plain(HIDDEN_NEEDLE.into())),
+            ..done("t1")
+        });
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        panel.tool_done(done("t2"));
+    }
+
+    fn apply_reply(panel: &mut MessagesPanel, reply: TranscriptLayoutReply, start: usize) -> Dirty {
+        panel.view_state.pending = None;
+        panel.view_state.force_full = false;
+        panel.view_state.reason = "";
+        let end = panel.message_count();
+        panel.apply_view_reply(reply, start, end)
+    }
+
+    fn apply(panel: &mut MessagesPanel, items: Vec<TranscriptItem>, start: usize) {
+        assert_eq!(
+            apply_reply(panel, TranscriptLayoutReply::Layout(items), start),
+            Dirty::YES
+        );
+    }
+
+    fn fail(panel: &mut MessagesPanel, start: usize) {
+        assert_eq!(
+            apply_reply(
+                panel,
+                TranscriptLayoutReply::Failed(LAYOUT_FAILURE.into()),
+                start,
+            ),
+            Dirty::YES
+        );
+    }
+
+    async fn await_layout(panel: &mut MessagesPanel) -> Dirty {
+        let pending = panel.view_state.pending.take().expect(LAYOUT_REQUEST);
+        assert_eq!(pending.generation, panel.view_state.generation);
+        let reply = tokio::time::timeout(LAYOUT_TIMEOUT, pending.rx)
+            .await
+            .expect(LAYOUT_TIMED_OUT)
+            .expect(LAYOUT_DROPPED);
+        panel.apply_view_reply(reply, pending.start, pending.end)
+    }
+
+    fn summary_of_last_group(panel: &MessagesPanel) -> &str {
+        panel
+            .view_state
+            .groups
+            .last()
+            .map(|group| group.summary_text.as_str())
+            .unwrap_or_default()
+    }
+
+    fn problem_for(view: &str, problem: &str) -> String {
+        VIEW_PROBLEM_FORMAT
+            .replace("{view}", view)
+            .replace("{problem}", problem)
+    }
+
+    #[tokio::test]
+    async fn a_real_provider_lays_out_the_transcript() {
+        let host = new_host();
+        host.load_source(VIEW_PLUGIN, GROUPED_VIEW_SOURCE).unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(GROUPED_VIEW)), false, false);
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+
+        assert_eq!(panel.view_state.items.len(), 2, "items");
+        assert!(panel.expanded_groups.is_empty(), "nothing expanded");
+        assert!(panel.cache.find_by_tool_id("t1").is_none(), "collapsed");
+        let text = view_text(&mut panel);
+        assert!(text.contains(SUMMARY), "{text}");
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_provider_falls_back_to_full() {
+        let host = new_host();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(MISSING_VIEW)), false, false);
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+        let expected = problem_for(MISSING_VIEW, MISSING_VIEW_PROBLEM);
+        assert_eq!(panel.take_view_problem(), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn unloading_the_active_view_falls_back_to_full() {
+        let host = new_host();
+        host.load_source(VIEW_PLUGIN, GROUPED_VIEW_SOURCE).unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(GROUPED_VIEW)), false, false);
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(!panel.view_state.items.is_empty());
+
+        host.unload(VIEW_PLUGIN).unwrap();
+        panel.reset_view_layout();
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_view_lays_out_again() {
+        let host = new_host();
+        host.load_source(VIEW_PLUGIN, GROUPED_VIEW_SOURCE).unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(GROUPED_VIEW)), false, false);
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+
+        host.unload(VIEW_PLUGIN).unwrap();
+        panel.reset_view_layout();
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(panel.view_state.disabled);
+
+        host.load_source(VIEW_PLUGIN, GROUPED_VIEW_SOURCE).unwrap();
+        panel.reset_view_layout();
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(!panel.view_state.disabled);
+        assert!(!panel.view_state.items.is_empty());
+        assert!(view_text(&mut panel).contains(SUMMARY));
+    }
+
+    #[test]
+    fn a_new_row_requests_a_suffix_from_its_group() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+
+        apply(&mut panel, vec![group_item("run:1", 1, 1)], 0);
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_non_incremental_view_requests_full_rows_on_append() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), false, false);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 2)],
+            0,
+        );
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 3)));
+    }
+
+    #[test]
+    fn a_non_incremental_view_requests_full_rows_on_update() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), false, false);
+        user_and_tool(&mut panel);
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            SECOND_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 3)));
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 2), message_item(3)],
+            0,
+        );
+
+        panel.tool_done(done("t1"));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 3)));
+    }
+
+    #[tokio::test]
+    async fn an_update_while_a_layout_is_pending_requests_again() {
+        let host = new_host();
+        host.load_source(STATUS_VIEW_PLUGIN, STATUS_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(STATUS_VIEW)), true, false);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        let pending = panel.view_state.pending.take().expect(LAYOUT_REQUEST);
+        assert_eq!(pending.generation, panel.view_state.generation);
+        let start = pending.start;
+        let end = pending.end;
+        let reply = tokio::time::timeout(LAYOUT_TIMEOUT, pending.rx)
+            .await
+            .expect(LAYOUT_TIMED_OUT)
+            .expect(LAYOUT_DROPPED);
+
+        panel.tool_done(done("t1"));
+        assert_eq!(panel.view_state.dirty_from, Some(1));
+        assert_eq!(panel.apply_view_reply(reply, start, end), Dirty::YES);
+        assert_eq!(panel.view_state.dirty_from, Some(1));
+        assert_eq!(
+            summary_of_last_group(&panel),
+            format!("{BASH_TOOL_NAME}:{STATUS_RUNNING}")
+        );
+
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert_eq!(
+            summary_of_last_group(&panel),
+            format!("{BASH_TOOL_NAME}:{STATUS_DONE}")
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_layout_reasons_follow_the_exchange() {
+        let host = new_host();
+        host.load_source(ECHO_VIEW_PLUGIN, ECHO_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = echo_panel(&host, ECHO_INCREMENTAL_VIEW);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("load:1:2:"));
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("append:2:2:"));
+
+        panel.tool_done(done("t1"));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("update:2:2:"));
+    }
+
+    #[tokio::test]
+    async fn non_incremental_layout_reasons_are_append_and_update() {
+        let host = new_host();
+        host.load_source(ECHO_VIEW_PLUGIN, ECHO_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = echo_panel(&host, ECHO_FULL_VIEW);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("load:1:2:"));
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("append:1:3:"));
+
+        panel.tool_done(done("t1"));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("update:1:3:"));
+    }
+
+    #[tokio::test]
+    async fn selecting_a_view_requests_with_select_reason() {
+        let host = new_host();
+        host.load_source(ECHO_VIEW_PLUGIN, ECHO_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        user_and_tool(&mut panel);
+        panel.set_view(Some(Arc::from(ECHO_INCREMENTAL_VIEW)), true, false);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("select:1:2:"));
+    }
+
+    #[tokio::test]
+    async fn resizing_requests_a_full_layout_with_resize_reason() {
+        let host = new_host();
+        host.load_source(ECHO_VIEW_PLUGIN, ECHO_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = echo_panel(&host, ECHO_INCREMENTAL_VIEW);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("load:1:2:"));
+
+        render(&mut panel, VIEW_WIDTH + 10, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("resize:1:2:"));
+    }
+
+    #[tokio::test]
+    async fn toggling_a_group_requests_a_full_layout_with_toggle_reason() {
+        let host = new_host();
+        host.load_source(ECHO_VIEW_PLUGIN, ECHO_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = echo_panel(&host, ECHO_INCREMENTAL_VIEW);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert!(summary_of_last_group(&panel).starts_with("load:1:2:"));
+
+        assert!(panel.toggle_group(1));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        let summary = summary_of_last_group(&panel);
+        assert!(summary.starts_with("toggle:1:2:"), "{summary}");
+        assert!(summary.ends_with(":true"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_layout_request_carries_its_context_fields() {
+        let host = new_host();
+        host.load_source(ECHO_VIEW_PLUGIN, ECHO_VIEW_SOURCE)
+            .unwrap();
+        let mut panel = echo_panel(&host, ECHO_INCREMENTAL_VIEW);
+        let session = MakiId::generate();
+        let task: Arc<str> = Arc::from(ECHO_TASK_ID);
+        panel.set_chat(session, Some(Arc::clone(&task)));
+        user_and_tool(&mut panel);
+        panel.thinking_delta(LIVE_THOUGHT);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+
+        let body_width = VIEW_WIDTH - 1 - GUTTER_COLS;
+        let expected = format!(
+            "load:1:2:{body_width}:true:{session}:{}:false",
+            task.as_ref()
+        );
+        assert_eq!(summary_of_last_group(&panel), expected);
+    }
+
+    #[test]
+    fn resetting_the_view_layout_reasks() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        panel.view_state.disabled = true;
+        panel.view_state.failures = MAX_VIEW_FAILURES;
+        panel.view_state.reason = VIEW_TOGGLE;
+        panel.expanded_groups.insert(1);
+        panel.view_problem = Some(String::from(LAYOUT_FAILURE));
+
+        panel.reset_view_layout();
+
+        assert!(panel.view_state.items.is_empty());
+        assert!(!panel.view_state.disabled);
+        assert_eq!(panel.view_state.failures, 0);
+        assert!(panel.view_state.force_full);
+        assert!(panel.view_state.reason.is_empty());
+        assert!(panel.expanded_groups.is_empty());
+        assert!(panel.view_problem.is_none());
+        assert!(panel.cache.segments().is_empty());
+    }
+
+    #[test]
+    fn a_generation_sync_resets_only_when_metadata_changes() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let generation = panel.view_state.generation;
+
+        panel.sync_view(true, false, true);
+        assert_eq!(panel.view_state.generation, generation);
+        assert!(!panel.view_state.items.is_empty());
+
+        panel.sync_view(false, false, true);
+        assert_eq!(panel.view_state.generation, generation + 1);
+        assert!(!panel.view_state.incremental);
+        assert!(panel.view_state.items.is_empty());
+
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        panel.view_state.disabled = true;
+        let generation = panel.view_state.generation;
+        panel.sync_view(false, false, true);
+        assert_eq!(panel.view_state.generation, generation + 1);
+        assert!(!panel.view_state.disabled);
+
+        let generation = panel.view_state.generation;
+        panel.sync_view(false, false, false);
+        assert_eq!(panel.view_state.generation, generation + 1);
+        assert!(!panel.view_state.incremental);
+    }
+
+    #[test]
+    fn a_layout_maps_items_to_segments() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let text = view_text(&mut panel);
+        assert!(text.contains(SELECTED_MESSAGE), "{text}");
+        assert!(text.contains(SUMMARY), "{text}");
+        assert!(text.contains(GUTTER), "{text}");
+    }
+
+    #[test]
+    fn expanding_inserts_the_hidden_rows() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items, 0);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(!view_text(&mut panel).contains(HIDDEN_NEEDLE));
+
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.group == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn collapsing_hides_them_again() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items, 0);
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.group == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert!(panel.cache.find_by_tool_id("t1").is_some(), "rows inserted");
+
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.group == Some(1))
+            .expect("summary segment");
+        click_segment(&mut panel, summary);
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert!(panel.cache.find_by_tool_id("t1").is_none(), "rows removed");
+        let text = view_text(&mut panel);
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+    }
+
+    #[test]
+    fn selecting_a_hidden_search_match_expands_its_group() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let items = vec![message_item(1), group_item("run:2", 2, 3)];
+        apply(&mut panel, items, 0);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.group == Some(1))
+            .expect("summary segment");
+
+        panel.scroll_to_segment(summary);
+
+        assert!(panel.expanded_groups.contains(&1));
+        assert_eq!(panel.view_state.reason, VIEW_TOGGLE);
+        assert!(!panel.auto_scroll);
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn search_reaches_hidden_rows_and_the_summary() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let texts = panel.segment_search_texts();
+        let summary = texts
+            .iter()
+            .find(|text| text.contains(SUMMARY))
+            .expect("summary text");
+        assert!(summary.contains(HIDDEN_NEEDLE), "{summary:?}");
+    }
+
+    #[test]
+    fn an_expanded_group_still_searches_its_summary() {
+        let mut panel = view_panel();
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        let items = vec![styled_group_item(
+            "run:1",
+            1,
+            1,
+            EXPANDED_SUMMARY,
+            "tool_success",
+        )];
+        apply(&mut panel, items.clone(), 0);
+        assert!(panel.toggle_group(0));
+        apply(&mut panel, items, 0);
+
+        let summary_seg = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.group == Some(0))
+            .expect("summary segment");
+        let texts = panel.segment_search_texts();
+        assert!(texts[summary_seg].contains(EXPANDED_SUMMARY));
+        assert!(
+            texts
+                .iter()
+                .enumerate()
+                .all(|(i, text)| i == summary_seg || !text.contains(EXPANDED_SUMMARY))
+        );
+    }
+
+    #[test]
+    fn expanding_while_pinned_releases_the_bottom_pin() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(panel.auto_scroll);
+        panel.toggle_group(1);
+        assert!(!panel.auto_scroll);
+    }
+
+    #[test]
+    fn a_live_group_claims_the_streaming_thought() {
+        let mut panel = view_panel();
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        apply(&mut panel, vec![group_with("run:1", 1, 1, true, true)], 0);
+        add_thinking(&mut panel, LIVE_THOUGHT, false);
+        assert!(!panel.live_thinking_rows_shown());
+        assert!(panel.live_thought_spins());
+        assert_eq!(panel.cadence(), Cadence::SPINNER);
+
+        let text = view_text(&mut panel);
+        assert!(text.contains(SUMMARY), "{text}");
+        assert!(!text.contains(LIVE_THOUGHT), "{text}");
+        let summary = panel
+            .cache
+            .segments()
+            .iter()
+            .position(|seg| seg.group == Some(0))
+            .expect("summary segment");
+        let gutter = panel.cache.get(summary).unwrap().gutter.as_ref().unwrap();
+        assert_ne!(gutter.content.as_ref(), GUTTER);
+
+        panel.toggle_group(0);
+        assert!(panel.live_thinking_rows_shown());
+        assert!(!panel.live_thought_spins());
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(view_text(&mut panel).contains(LIVE_THOUGHT));
+    }
+
+    #[test]
+    fn a_theme_change_rebakes_the_summary_style() {
+        crate::theme::set(Theme::from_toml(THEME_ONE).unwrap());
+        let mut panel = view_panel();
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        apply(
+            &mut panel,
+            vec![styled_group_item("run:1", 1, 1, SUMMARY, "tool_success")],
+            0,
+        );
+        let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(style_of(&terminal, SUMMARY).fg, Some(THEME_SUCCESS_ONE));
+        assert_eq!(style_of(&terminal, GUTTER).fg, Some(THEME_SUCCESS_ONE));
+
+        crate::theme::set(Theme::from_toml(THEME_TWO).unwrap());
+        let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(style_of(&terminal, SUMMARY).fg, Some(THEME_SUCCESS_TWO));
+        assert_eq!(style_of(&terminal, GUTTER).fg, Some(THEME_SUCCESS_TWO));
+    }
+
+    #[test]
+    fn a_suffix_reply_keeps_the_prefix_segments() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let prefix = segment_text(&panel, 0);
+        let len_before = panel.cache.len();
+
+        apply(&mut panel, vec![group_item("run:2", 2, 3)], 1);
+        assert_eq!(segment_text(&panel, 0), prefix);
+        assert_eq!(panel.cache.len(), len_before);
+    }
+
+    #[test]
+    fn a_stale_reply_cannot_overwrite_a_newer_layout() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let (tx, rx) = oneshot::channel();
+        let generation = panel.view_state.generation;
+        panel.view_state.pending = Some(PendingView {
+            rx,
+            start: 0,
+            end: panel.message_count(),
+            generation,
+        });
+        panel.view_state.generation += 1;
+        tx.send(TranscriptLayoutReply::Layout(vec![message_item(1)]))
+            .unwrap();
+        assert_eq!(panel.poll_view_layout(), Dirty::NO);
+        assert!(panel.view_state.items.is_empty());
+    }
+
+    #[test]
+    fn rapid_events_coalesce_to_one_request() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            SELECTED_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv(), Some(("layout", Vec::new())));
+
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            SECOND_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(
+            probe.try_recv(),
+            None,
+            "a second request while one is in flight"
+        );
+    }
+
+    #[test]
+    fn a_missing_view_falls_back_and_warns_once() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        assert_eq!(
+            apply_reply(&mut panel, TranscriptLayoutReply::Missing, 0),
+            Dirty::YES
+        );
+        assert!(panel.view_state.disabled);
+        assert_eq!(panel.view_state.failures, 1);
+        let expected = problem_for(VIEW, MISSING_VIEW_PROBLEM);
+        assert_eq!(panel.take_view_problem(), Some(expected));
+        assert!(panel.take_view_problem().is_none());
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn a_first_failure_falls_back_and_reports_once() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        let expected = String::from(LAYOUT_FAILURE);
+        fail(&mut panel, 0);
+        assert!(panel.view_state.items.is_empty());
+        assert!(!panel.view_state.disabled);
+        assert_eq!(panel.take_view_problem(), Some(expected));
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+
+        fail(&mut panel, 0);
+        assert_eq!(panel.view_state.failures, 2);
+        assert!(!panel.view_state.disabled);
+        assert!(panel.take_view_problem().is_none());
+
+        fail(&mut panel, 0);
+        assert_eq!(panel.view_state.failures, 3);
+        assert!(panel.view_state.disabled);
+        assert!(panel.take_view_problem().is_none());
+    }
+
+    #[test]
+    fn a_later_failure_keeps_the_previous_layout() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        let expected = String::from(LAYOUT_FAILURE);
+        fail(&mut panel, 1);
+        assert_eq!(panel.view_state.failures, 1);
+        assert_eq!(panel.view_state.items.len(), 2);
+        assert_eq!(panel.take_view_problem(), Some(expected));
+        let text = view_text(&mut panel);
+        assert!(text.contains(SUMMARY), "{text}");
+        assert!(!text.contains(HIDDEN_NEEDLE), "{text}");
+
+        fail(&mut panel, 1);
+        fail(&mut panel, 1);
+        assert!(panel.view_state.disabled);
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn a_successful_layout_resets_failures_and_clears_the_problem() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        fail(&mut panel, 0);
+        assert_eq!(panel.view_state.failures, 1);
+        assert!(panel.take_view_problem().is_some());
+
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 3)],
+            0,
+        );
+        assert_eq!(panel.view_state.failures, 0);
+        assert!(!panel.view_state.disabled);
+
+        fail(&mut panel, 1);
+        let expected = String::from(LAYOUT_FAILURE);
+        assert_eq!(panel.take_view_problem(), Some(expected));
+    }
+
+    #[test]
+    fn a_host_formatted_failure_is_reported_as_is() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        assert_eq!(
+            apply_reply(
+                &mut panel,
+                TranscriptLayoutReply::Failed(REPORTED_FAILURE.into()),
+                0,
+            ),
+            Dirty::YES
+        );
+        assert_eq!(
+            panel.take_view_problem(),
+            Some(String::from(REPORTED_FAILURE))
+        );
+    }
+
+    #[test]
+    fn a_later_failure_keeps_failed_rows_in_the_next_append() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 2)],
+            0,
+        );
+
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((2, 2)));
+        fail(&mut panel, 1);
+        assert_eq!(panel.view_state.stalled_at, Some(3));
+
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), None, "no immediate retry");
+
+        panel.tool_start(start("t3", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((2, 3)));
+        assert!(panel.view_state.stalled_at.is_none());
+        apply(&mut panel, vec![group_item("run:2", 2, 4)], 1);
+
+        let mut covered = 0;
+        for item in &panel.view_state.items {
+            assert_eq!(item.start_msg, covered);
+            covered = item.end_msg + 1;
+        }
+        assert_eq!(covered, panel.message_count());
+    }
+
+    #[test]
+    fn a_declined_layout_falls_back_without_retrying() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+        assert_eq!(
+            apply_reply(&mut panel, TranscriptLayoutReply::Declined, 0),
+            Dirty::YES
+        );
+        assert_eq!(panel.view_state.failures, 0);
+        assert!(!panel.view_state.disabled);
+        assert!(panel.take_view_problem().is_none());
+
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), None, "no retry without a change");
+        assert!(view_text(&mut panel).contains(SELECTED_MESSAGE));
+
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            SECOND_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_failed_first_layout_falls_back_without_retrying() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+        fail(&mut panel, 0);
+        assert_eq!(panel.view_state.failures, 1);
+        assert!(panel.take_view_problem().is_some());
+
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), None, "no retry without a change");
+        assert!(view_text(&mut panel).contains(SELECTED_MESSAGE));
+
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            SECOND_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_closed_host_channel_becomes_a_failure() {
+        let mut panel = view_panel();
+        two_tools(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert!(panel.view_state.pending.is_some());
+
+        assert_eq!(panel.tick(), Dirty::YES);
+
+        assert_eq!(panel.view_state.failures, 1);
+        let expected = problem_for(VIEW, HOST_GONE_PROBLEM);
+        assert_eq!(panel.take_view_problem(), Some(expected));
+        assert!(view_text(&mut panel).contains(HIDDEN_NEEDLE));
+    }
+
+    #[test]
+    fn every_message_mutation_is_visible_to_prepared_rows() {
+        let mut panel = view_panel();
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows[1].status, Some(STATUS_RUNNING));
+        assert_eq!(rows[1].header.as_deref(), Some("t1"));
+
+        let mut event = start("t1", BASH_TOOL_NAME);
+        event.summary = "renamed".into();
+        event.annotation = Some("note".into());
+        event.raw_input = Some(serde_json::json!({ "command": "cargo test" }));
+        panel.tool_start(event);
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows[1].header.as_deref(), Some("renamed"));
+        assert_eq!(rows[1].command.as_deref(), Some("cargo test"));
+        assert_eq!(rows[1].annotation.as_deref(), Some("note"));
+
+        let prepares = panel.row_cache.prepares();
+        panel.tool_output("t1", "chunk");
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(panel.row_cache.prepares(), prepares + 1);
+        assert_eq!(rows[1].header.as_deref(), Some("renamed"));
+
+        panel.tool_snapshot("t1", BufferSnapshot::plain_text("snapshot".into()), None);
+        assert_eq!(panel.row_cache.prepares(), prepares + 2);
+        assert_eq!(
+            panel.row_cache.rows(&panel.messages, 0)[1]
+                .header
+                .as_deref(),
+            Some("renamed")
+        );
+        panel.tool_header_snapshot("t1", BufferSnapshot::plain_text("new header".into()), None);
+        assert_eq!(
+            panel.row_cache.rows(&panel.messages, 0)[1]
+                .header
+                .as_deref(),
+            Some("new header")
+        );
+
+        panel.annotate_tool("t1", "more");
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert!(rows[1].annotation.as_deref().unwrap().contains("more"));
+        panel.update_tool_summary("t1", "second header");
+        assert_eq!(
+            panel.row_cache.rows(&panel.messages, 0)[1]
+                .header
+                .as_deref(),
+            Some("second header")
+        );
+        panel.set_tool_turn_usage("t1", "10 tokens".into());
+        assert_eq!(
+            panel.row_cache.rows(&panel.messages, 0)[1].usage.as_deref(),
+            Some("10 tokens")
+        );
+
+        panel.tool_done(done("t1"));
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows[1].status, Some(STATUS_DONE));
+        assert_eq!(rows[1].lines, Some(1));
+
+        panel.replace(
+            1,
+            DisplayMessage::new(DisplayRole::Assistant, "replaced".into()),
+        );
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows[1].kind, RowKind::Assistant);
+        assert!(rows[1].header.is_none());
+
+        panel.progress_update("progress".into());
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        let progress = rows.last().unwrap();
+        assert_eq!(progress.kind, RowKind::Assistant);
+        assert!(progress.progress_update);
+
+        panel.plugin_item_start(&chat_item(
+            "job-1",
+            "monitor",
+            "running",
+            ChatItemStatus::Running,
+            None,
+        ));
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        let item = rows.last().unwrap();
+        assert_eq!(item.kind, RowKind::PluginItem);
+        assert_eq!(item.tool.as_deref(), Some("monitor"));
+        assert_eq!(item.status, Some(STATUS_RUNNING));
+        assert!(item.running);
+
+        panel.plugin_item_finish(&chat_item(
+            "job-1",
+            "ci",
+            "finished",
+            ChatItemStatus::Done,
+            None,
+        ));
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        let item = rows.last().unwrap();
+        assert_eq!(item.tool.as_deref(), Some("ci"));
+        assert_eq!(item.status, Some(STATUS_DONE));
+        assert!(!item.running);
+
+        let prepares = panel.row_cache.prepares();
+        panel.load_messages(vec![DisplayMessage::new(
+            DisplayRole::Error,
+            "loaded".into(),
+        )]);
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, RowKind::Error);
+        assert_eq!(panel.row_cache.prepares(), prepares + 1);
+
+        let prepares = panel.row_cache.prepares();
+        panel.reset_view_layout();
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(panel.row_cache.prepares(), prepares + 1);
+    }
+
+    #[tokio::test]
+    async fn a_redacted_view_prepares_no_content_fields() {
+        const REDACTED_VIEW_PLUGIN: &str = "redactedview";
+        const REDACTED_VIEW_SOURCE: &str = r#"
+maki.api.register_transcript_view({
+  name = "redacted",
+  layout = function(rows)
+    local items = {}
+    for i = 1, #rows do
+      items[#items + 1] = { kind = "message", index = rows[i].index }
+    end
+    return items
+  end,
+})
+"#;
+        const COMMAND: &str = "ls";
+        let host = new_host();
+        host.load_source_with_permissions(
+            REDACTED_VIEW_PLUGIN,
+            REDACTED_VIEW_SOURCE,
+            maki_lua::PluginPermissions::denied(),
+        )
+        .unwrap();
+        let info = host.transcript_view_reader().load().views[0].clone();
+        assert!(info.redacted);
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(
+            Some(Arc::clone(&info.name)),
+            info.incremental,
+            info.redacted,
+        );
+        let mut event = start("t1", BASH_TOOL_NAME);
+        event.summary = "header".into();
+        event.annotation = Some("note".into());
+        event.raw_input = Some(serde_json::json!({ "command": COMMAND }));
+        event.output = Some(ToolOutput::Plain("one\ntwo".into()));
+        panel.tool_start(event);
+
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows[0].kind, RowKind::Tool);
+        assert_eq!(rows[0].tool.as_deref(), Some(BASH_TOOL_NAME));
+        assert_eq!(rows[0].status, Some(STATUS_RUNNING));
+        assert_eq!(rows[0].annotation.as_deref(), Some("note"));
+        assert!(rows[0].header.is_none());
+        assert!(rows[0].command.is_none());
+        assert!(rows[0].path.is_none());
+        assert!(rows[0].diff.is_none());
+        assert!(rows[0].lines.is_none());
+        assert!(rows[0].instructions.is_empty());
+
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(await_layout(&mut panel).await, Dirty::YES);
+        assert_eq!(panel.view_state.items.len(), 1);
+    }
+
+    #[test]
+    fn repeated_thinking_deltas_do_not_request_layouts() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+        apply(&mut panel, vec![group_with("run:1", 1, 1, true, true)], 0);
+        assert_eq!(panel.view_state.live_group, Some(0));
+
+        panel.thinking_delta("first");
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+        apply(&mut panel, vec![group_with("run:1", 1, 1, true, true)], 0);
+        assert_eq!(panel.view_state.dirty_from, None);
+
+        panel.thinking_delta("second");
+        panel.thinking_delta("third");
+        assert_eq!(
+            panel.view_state.dirty_from, None,
+            "deltas inside a live group are not observable"
+        );
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), None);
+
+        panel.flush();
+        assert_eq!(panel.message_count(), 2);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+    }
+
+    #[test]
+    fn tool_output_and_snapshot_only_dirty_on_observable_change() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 2)));
+        apply(&mut panel, vec![message_item(1), message_item(2)], 0);
+
+        panel.tool_output("t1", "chunk");
+        panel.tool_snapshot("t1", BufferSnapshot::plain_text("body".into()), None);
+        assert_eq!(panel.view_state.dirty_from, None);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), None);
+
+        panel.annotate_tool("t1", "note");
+        assert_eq!(panel.view_state.dirty_from, Some(1));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((2, 1)));
+    }
+
+    #[test]
+    fn a_burst_while_pending_merges_into_one_follow_up() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        panel.tool_start(start("t3", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 4)));
+        apply(
+            &mut panel,
+            vec![
+                message_item(1),
+                message_item(2),
+                message_item(3),
+                message_item(4),
+            ],
+            0,
+        );
+
+        panel.annotate_tool("t3", "first");
+        assert_eq!(panel.view_state.dirty_from, Some(3));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((4, 1)));
+
+        panel.annotate_tool("t1", "second");
+        panel.annotate_tool("t2", "third");
+        assert_eq!(panel.view_state.dirty_from, Some(1));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(
+            probe.try_recv_layout(),
+            None,
+            "one pending request per chat"
+        );
+
+        apply(&mut panel, vec![message_item(4)], 3);
+        assert_eq!(panel.view_state.dirty_from, Some(1));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(
+            probe.try_recv_layout(),
+            Some((2, 3)),
+            "one follow-up from the merged earliest dirty row"
+        );
+        apply(
+            &mut panel,
+            vec![message_item(2), message_item(3), message_item(4)],
+            1,
+        );
+
+        let rows = panel.row_cache.rows(&panel.messages, 0);
+        assert_eq!(rows[1].annotation.as_deref(), Some("second"));
+        assert_eq!(rows[2].annotation.as_deref(), Some("third"));
+        assert_eq!(rows[3].annotation.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn multiple_mutations_in_one_frame_send_one_request() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            SELECTED_MESSAGE.into(),
+        ));
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        panel.tool_start(start("t3", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 4)));
+        apply(
+            &mut panel,
+            vec![
+                message_item(1),
+                message_item(2),
+                message_item(3),
+                message_item(4),
+            ],
+            0,
+        );
+
+        panel.annotate_tool("t1", "a");
+        panel.annotate_tool("t2", "b");
+        panel.annotate_tool("t3", "c");
+        assert_eq!(panel.view_state.dirty_from, Some(1));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((2, 3)));
+        assert_eq!(probe.try_recv_layout(), None, "one request per frame");
+    }
+
+    #[test]
+    fn no_view_skips_layout_requests_and_polling() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        user_and_tool(&mut panel);
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), None);
+        assert!(panel.view_state.pending.is_none());
+        panel.sync_view(true, false, false);
+        let _ = panel.tick();
+        assert_eq!(probe.try_recv_layout(), None);
+        assert!(panel.view_state.dirty_from.is_none());
+    }
 }

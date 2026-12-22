@@ -7,21 +7,27 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
+use maki_agent::tools::ToolRegistry;
+use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle, ToolOutput};
 use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use maki_lua::{
     EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
-    LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
+    LuaCommandReader, PatternRule, PluginHost, PluginPermissions, PluginReach, Reveal, SyntaxRule,
+    TextEdit, TranscriptViewReader,
 };
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::OpenSession;
 use crate::app::App;
+use crate::components::messages::MessagesPanel;
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
+use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
 use crate::storage_writer::StorageWriter;
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
 
@@ -51,6 +57,48 @@ const STRONG_QUERY: &str = "(strong_emphasis (emphasis_delimiter) @hidden) @stro
 const HIDDEN_CAPTURE: &str = "hidden";
 const STRONG_CAPTURE: &str = "strong";
 const INSTANT_REVEAL: u64 = 0;
+const TRANSCRIPT_VIEW_PLUGIN: &str = "transcript_bench";
+const TRANSCRIPT_BENCH_WIDTH: u16 = 80;
+const TRANSCRIPT_BENCH_HEIGHT: u16 = 24;
+const TRANSCRIPT_DIFF_LINES: usize = 60;
+const TRANSCRIPT_DIFF_ANNOTATION: &str = "+1 -1";
+const TRANSCRIPT_TIMESTAMP: &str = "12:00";
+const TRANSCRIPT_USAGE: &str = "1k tokens";
+const TRANSCRIPT_GROUPS_OF: usize = 4;
+const TRANSCRIPT_VIEW_SOURCE: &str = r#"
+local function pairs(rows)
+  local items = {}
+  local i = 1
+  while i <= #rows do
+    local first = rows[i].index
+    local last = first
+    if i + 1 <= #rows then
+      last = rows[i + 1].index
+    end
+    local body = maki.ui.buf({ scratch = true })
+    body:line((last - first + 1) .. " rows")
+    items[#items + 1] = {
+      kind = "group",
+      id = "g" .. first,
+      first = first,
+      last = last,
+      body = body,
+    }
+    i = i + 2
+  end
+  return items
+end
+maki.api.register_transcript_view({
+  name = "full",
+  incremental = false,
+  layout = pairs,
+})
+maki.api.register_transcript_view({
+  name = "tail",
+  incremental = true,
+  layout = pairs,
+})
+"#;
 
 /// No Lua, no MCP and no agent, so the numbers are the UI's own work. The
 /// model is a tier default rather than a named one, so the bench keeps
@@ -84,6 +132,7 @@ pub fn app(storage: StateDir) -> App {
         permissions,
         Arc::from([]),
         EventHandle::disconnected_for_test(),
+        TranscriptViewReader::empty(),
     )
 }
 
@@ -284,5 +333,150 @@ impl LiveMessage {
     /// Lines of the collapsed tail, the way live thinking is drawn.
     pub fn render_tail(&mut self, rows: usize, width: u16) -> usize {
         self.0.render_tail(rows, width).map_or(0, <[_]>::len)
+    }
+}
+
+fn diff_body(i: usize, changed: bool) -> String {
+    (0..TRANSCRIPT_DIFF_LINES)
+        .map(|line| {
+            if changed && line == TRANSCRIPT_DIFF_LINES / 2 {
+                format!("changed {i}")
+            } else {
+                format!("line {i}:{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn edit_message(i: usize) -> DisplayMessage {
+    let mut msg = DisplayMessage::new(
+        DisplayRole::Tool(Box::new(ToolRole {
+            id: format!("tool-{i}"),
+            status: ToolStatus::Success,
+            name: Arc::from("edit"),
+        })),
+        format!("edit file {i}\nresult"),
+    );
+    msg.annotation = Some(TRANSCRIPT_DIFF_ANNOTATION.into());
+    msg.timestamp = Some(TRANSCRIPT_TIMESTAMP.into());
+    msg.turn_usage = Some(TRANSCRIPT_USAGE.into());
+    msg.tool_raw_input = Some(Arc::new(
+        serde_json::json!({ "command": format!("edit file {i}") }),
+    ));
+    msg.tool_output = Some(Arc::new(ToolOutput::Diff {
+        path: format!("/tmp/file-{i}.rs"),
+        before: diff_body(i, false),
+        after: diff_body(i, true),
+        summary: String::new(),
+    }));
+    msg
+}
+
+fn fill_transcript(panel: &mut MessagesPanel, count: usize) -> String {
+    let mut tail_tool = String::new();
+    for i in 0..count {
+        let msg = match i % TRANSCRIPT_GROUPS_OF {
+            0 => DisplayMessage::new(DisplayRole::User, format!("user message {i}")),
+            1 => DisplayMessage::new(DisplayRole::Assistant, format!("assistant message {i}")),
+            2 => DisplayMessage::new(DisplayRole::Thinking, format!("thinking {i}")),
+            _ => edit_message(i),
+        };
+        if let DisplayRole::Tool(tool) = &msg.role {
+            tail_tool = tool.id.clone();
+        }
+        panel.push(msg);
+    }
+    tail_tool
+}
+
+/// Row preparation work alone: a warm cached transcript, an observable
+/// structural update, and a tool chunk that changes no row metadata.
+pub struct TranscriptRowsBench {
+    panel: MessagesPanel,
+    count: usize,
+    tail_tool: String,
+}
+
+impl TranscriptRowsBench {
+    pub fn new(count: usize, redacted: bool) -> Self {
+        let mut panel =
+            MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+        panel.set_view(Some(Arc::from("bench.view")), true, redacted);
+        let tail_tool = fill_transcript(&mut panel, count);
+        Self {
+            panel,
+            count,
+            tail_tool,
+        }
+    }
+
+    pub fn rows(&mut self, start: usize) -> usize {
+        self.panel.prepared_rows(start).len()
+    }
+
+    pub fn update_tail(&mut self, step: usize) -> usize {
+        self.panel
+            .annotate_tool(&self.tail_tool, &format!("note {step}"));
+        self.panel.prepared_rows(self.count.saturating_sub(1)).len()
+    }
+
+    pub fn stream_tail(&mut self, chunk: usize) -> usize {
+        self.panel
+            .tool_output(&self.tail_tool, &format!("chunk {chunk}"));
+        self.panel.prepared_rows(self.count.saturating_sub(1)).len()
+    }
+}
+
+/// End-to-end layout updates through a real plugin host: row preparation,
+/// the Lua layout call and applying the reply on the UI thread.
+pub struct TranscriptLayoutBench {
+    _host: PluginHost,
+    panel: MessagesPanel,
+    terminal: Terminal<TestBackend>,
+    tail_tool: String,
+    step: usize,
+}
+
+impl TranscriptLayoutBench {
+    pub fn new(count: usize, view: &str, incremental: bool) -> Self {
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        host.load_source(TRANSCRIPT_VIEW_PLUGIN, TRANSCRIPT_VIEW_SOURCE)
+            .unwrap();
+        let view_name = format!("{TRANSCRIPT_VIEW_PLUGIN}.{view}");
+        let mut panel = MessagesPanel::new(UiConfig::default(), host.event_handle());
+        panel.set_view(Some(Arc::from(view_name)), incremental, false);
+        let tail_tool = fill_transcript(&mut panel, count);
+        let terminal = Terminal::new(TestBackend::new(
+            TRANSCRIPT_BENCH_WIDTH,
+            TRANSCRIPT_BENCH_HEIGHT,
+        ))
+        .unwrap();
+        Self {
+            _host: host,
+            panel,
+            terminal,
+            tail_tool,
+            step: 0,
+        }
+    }
+
+    pub fn update_tail(&mut self) {
+        self.step += 1;
+        self.panel
+            .annotate_tool(&self.tail_tool, &format!("note {}", self.step));
+        let Self {
+            panel, terminal, ..
+        } = self;
+        terminal
+            .draw(|frame| panel.view(frame, frame.area(), false, true, &[]))
+            .unwrap();
+        loop {
+            let _ = panel.tick();
+            if !panel.view_pending() {
+                break;
+            }
+            thread::yield_now();
+        }
     }
 }

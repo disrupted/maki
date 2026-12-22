@@ -901,6 +901,109 @@ maki.api.register_command({
 
 ---
 
+### `maki.api.register_transcript_view()` {#maki-api-register_transcript_view}
+
+```lua
+maki.api.register_transcript_view({opts})
+```
+
+Registers a transcript view that decides how the chat groups rows and
+what a collapsed group shows. The TUI keeps scrolling, search, expansion,
+selection and streaming. A view only returns the layout.
+
+The name is namespaced after your plugin, like `register_action`:
+`register_transcript_view({ name = "quiet", ... })` in `init.lua` becomes
+`"user.quiet"`, in a package `acme` it becomes `"acme.quiet"`, and a
+built-in plugin registers under `"maki."`. Set `ui.transcript_view` to
+the returned full name to select it. An empty value or `none` shows every
+row.
+
+`layout(rows, ctx)` runs without async I/O and must return within the
+deadline. The host waits 500ms for the call and fails it when the deadline
+passes. A long loop must yield with `maki.async.sleep(0)`. Return `nil` to
+leave the transcript as it is, or a list of `message` and `group` items
+that covers every row you received, in order:
+
+```lua
+{ kind = "message", index = 3 }
+{ kind = "group", id = "run-3", first = 3, last = 6,
+  body = maki.ui.buf({ scratch = true }):line("3 commands"),
+  gutter = { text = "●", style = "tool_success", spins = true } }
+```
+
+A group hides `first..last` and shows `body`, a Buf the host snapshots
+when `layout` returns. Named span styles follow the active theme.
+`gutter.spins` marks a live gutter the host animates. Clicking a summary
+expands the hidden rows, which the host renders itself. `live = true` on
+the last group claims the streaming thought.
+
+Each row carries `index` and `kind` (`user`, `assistant`, `thinking`,
+`tool`, `notice`, `error`, `done`, `plugin_item`), and when the host has
+them `tool`, `status`, `running`, `failed`, `header`, `command`,
+`annotation`, `path`, `diff` (`added`/`removed`), `lines`, `instructions`,
+`usage`, `timestamp`, `task_end`, `background`, and `progress_update`.
+Rows never carry message or tool output bodies.
+
+`ctx` carries `start` (the absolute index of `rows[1]`), `width` (body
+columns after the gutter), `reason` (`load`, `append`, `update`, `resize`,
+`toggle`, `select`), `live_thinking`, `session_id`, `task_id`, and
+`ctx:is_expanded(id)`.
+
+`incremental = true` lets the host pass only the rows after a change,
+starting at `ctx.start`. Return items for those rows only. The host may
+still ask for the full transcript, so handle both.
+
+Without `session_read` the content fields (`header`, `command`, `path`,
+`diff`, `instructions`) are withheld and the host warns once. The view
+still works from the structural fields.
+
+**Parameters:**
+
+- `{opts}` (`table`) `{ name = "quiet", layout = fn, incremental = false }`.
+
+**Returns:** (`string`) The full name to set in `ui.transcript_view`, like `"user.quiet"`.
+
+**Example:**
+
+```lua
+-- One summary for each run of thinking and tool rows.
+maki.api.register_transcript_view({
+  name = "quiet",
+  incremental = true,
+  layout = function(rows, ctx)
+    local items, run = {}, nil
+    local function flush()
+      if not run then return end
+      local body = maki.ui.buf({ scratch = true })
+      body:line(string.format("%d steps", run.count))
+      items[#items + 1] = {
+        kind = "group",
+        id = "run-" .. run.first,
+        first = run.first,
+        last = run.last,
+        body = body,
+      }
+      run = nil
+    end
+    for i = 1, #rows do
+      local row = rows[i]
+      if row.kind == "thinking" or row.kind == "tool" then
+        run = run or { first = row.index, last = row.index, count = 0 }
+        run.last = row.index
+        run.count = run.count + 1
+      else
+        flush()
+        items[#items + 1] = { kind = "message", index = row.index }
+      end
+    end
+    flush()
+    return items
+  end,
+})
+```
+
+---
+
 ### `maki.api.create_autocmd()` {#maki-api-create_autocmd}
 
 ```lua

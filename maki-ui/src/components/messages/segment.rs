@@ -82,6 +82,12 @@ pub(super) struct Segment {
     /// the click finds its message. Rendering also reads it to give user
     /// messages the `user_bg` base style.
     pub msg_index: Option<usize>,
+    /// Set on a view summary: the group key this row stands in for, which is
+    /// its first message index.
+    pub group: Option<usize>,
+    /// A view summary, collapsed or still live. It takes the tool row
+    /// background even before it has a group key.
+    pub summary: bool,
     /// What a click can expand. On thinking, `output` means it is drawn
     /// collapsed: the click answers what the reader sees, not the config.
     pub truncation: SectionFlags,
@@ -130,6 +136,22 @@ impl Segment {
         }
     }
 
+    pub fn summary(
+        group: Option<usize>,
+        lines: Vec<Line<'static>>,
+        gutter: Span<'static>,
+        gutter_spins: bool,
+    ) -> Self {
+        Self {
+            lines,
+            group,
+            summary: true,
+            gutter: Some(gutter),
+            gutter_spins,
+            ..Self::default()
+        }
+    }
+
     pub fn lines(&self) -> &[Line<'static>] {
         &self.lines
     }
@@ -138,6 +160,13 @@ impl Segment {
         self.lines = lines;
         self.stale = false;
         self.invalidate_height();
+    }
+
+    pub fn rebake_summary(&mut self, lines: Vec<Line<'static>>, gutter: Span<'static>) {
+        self.set_lines(lines);
+        if !self.gutter_spins {
+            self.gutter = Some(gutter);
+        }
     }
 
     /// Rows the lines take at `width`, measured at that width whatever
@@ -496,6 +525,13 @@ impl SegmentCache {
         self.segments.truncate(len);
     }
 
+    /// Drops the cache back to the start of a group so the next build re-derives
+    /// its segments from `msg_count`.
+    pub fn truncate_for_rebuild(&mut self, len: usize, msg_count: usize) {
+        self.segments.truncate(len);
+        self.msg_count = msg_count;
+    }
+
     /// Books the spacer and instruction slots a tool fills in later, when its
     /// output finally arrives. Splicing them in at that point would shift
     /// every segment after them, and plenty of things hold a segment index by
@@ -841,6 +877,19 @@ mod tests {
             gutter: Some(Span::raw("● ")),
             ..Segment::with_lines(lines, None)
         }
+    }
+
+    #[test]
+    fn truncate_for_rebuild_resets_segments_and_message_count() {
+        let mut cache = SegmentCache::new();
+        cache.push(Segment::with_lines(vec![Line::raw("a")], None));
+        cache.push(Segment::with_lines(vec![Line::raw("b")], None));
+        cache.mark_built(2);
+
+        cache.truncate_for_rebuild(1, 1);
+
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.msg_count(), 1);
     }
 
     #[test]

@@ -414,6 +414,53 @@ impl Chat {
         self.messages_panel.scroll_to_segment(segment_index);
     }
 
+    pub(crate) fn set_transcript_view(
+        &mut self,
+        view: Option<Arc<str>>,
+        incremental: bool,
+        redacted: bool,
+    ) {
+        self.messages_panel.set_view(view, incremental, redacted);
+    }
+
+    pub(crate) fn transcript_view(&self) -> Option<&Arc<str>> {
+        self.messages_panel.active_view()
+    }
+
+    pub(crate) fn sync_transcript_view(
+        &mut self,
+        incremental: bool,
+        redacted: bool,
+        registered: bool,
+    ) {
+        self.messages_panel
+            .sync_view(incremental, redacted, registered);
+    }
+
+    pub(crate) fn take_transcript_problem(&mut self) -> Option<String> {
+        self.messages_panel.take_view_problem()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transcript_view_incremental(&self) -> bool {
+        self.messages_panel.view_incremental()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transcript_view_redacted(&self) -> bool {
+        self.messages_panel.view_redacted()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transcript_view_disabled(&self) -> bool {
+        self.messages_panel.view_disabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transcript_view_generation(&self) -> u64 {
+        self.messages_panel.view_generation()
+    }
+
     pub fn restore_scroll(&mut self, scroll: ScrollPos, auto_scroll: bool) {
         self.messages_panel.restore_scroll(scroll, auto_scroll);
     }
@@ -844,7 +891,9 @@ pub fn history_to_display(
                             } else {
                                 DisplayRole::Thinking
                             };
-                            display.push(DisplayMessage::new(role, thinking.clone()));
+                            let mut message = DisplayMessage::new(role, thinking.clone());
+                            message.progress_update = *progress_update;
+                            display.push(message);
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -905,6 +954,7 @@ pub fn history_to_display(
                                 detail: None,
                                 detail_expanded: false,
                                 task_end: None,
+                                progress_update: false,
                             });
                         }
                         _ => {}
@@ -1550,7 +1600,9 @@ mod tests {
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
+        assert_eq!(display[0].progress_update, progress_update);
         assert_eq!(display[1].role, DisplayRole::Assistant);
+        assert!(!display[1].progress_update);
     }
 
     const RESTORE_OUTPUT: &str = "rendered output";

@@ -77,7 +77,7 @@ use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
     InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
-    PluginReach, WinView, is_reserved,
+    PluginReach, TranscriptViewReader, WinView, is_reserved,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
@@ -162,6 +162,7 @@ const WORKFLOW_OFF_MSG: &str = "Workflow mode: off";
 const YOLO_ON_MSG: &str = "YOLO mode enabled";
 const YOLO_OFF_MSG: &str = "YOLO mode disabled";
 const BTW_USAGE_MSG: &str = "Usage: /btw <question>";
+const TRANSCRIPT_VIEW_OFF_ARG: &str = "none";
 const AGENT_BUSY_MSG: &str = "Agent is busy, try again later";
 const SHELL_CD_REFUSED_MSG: &str = "Only /cd can change the working directory";
 const UNKNOWN_COMMAND_PREFIX: &str = "Unknown command:";
@@ -632,6 +633,12 @@ pub struct App {
     /// before a reload hands the sessions over.
     pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
+    /// The active transcript view, app-wide and display-only, from
+    /// `ui.transcript_view`.
+    pub(crate) transcript_view: Option<Arc<str>>,
+    pub(crate) transcript_view_reader: TranscriptViewReader,
+    /// Last published view-name generation this app reacted to.
+    transcript_views_generation: u64,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
     /// model, and the event loop swaps the live one in on the first tick.
@@ -685,7 +692,20 @@ impl App {
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
+        transcript_view_reader: TranscriptViewReader,
     ) -> Self {
+        let transcript_view = configured_transcript_view(&ui_config);
+        let (transcript_views_generation, transcript_view_incremental, transcript_view_redacted) = {
+            let snapshot = transcript_view_reader.load();
+            let info = transcript_view
+                .as_ref()
+                .and_then(|view| snapshot.views.iter().find(|info| &info.name == view));
+            (
+                snapshot.generation,
+                info.is_some_and(|info| info.incremental),
+                info.is_some_and(|info| info.redacted),
+            )
+        };
         scrollbar::set_enabled(ui_config.scrollbar);
         let state = SessionState::from_session(session, model, &storage);
         let typewriter = ui_config.typewriter_ms_per_char;
@@ -702,7 +722,7 @@ impl App {
         input_box
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
-        let app = Self {
+        let mut app = Self {
             chats: vec![Chat::new(
                 state.session.id,
                 None,
@@ -772,6 +792,9 @@ impl App {
             permissions,
             saved_rule_removals: Vec::new(),
             lua_event_handle,
+            transcript_view: transcript_view.clone(),
+            transcript_view_reader,
+            transcript_views_generation,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
             input_writer: InputWriter::Untouched,
@@ -788,6 +811,11 @@ impl App {
             mailbox: None,
             restoring: Arc::new(AtomicBool::new(false)),
         };
+        app.chats[0].set_transcript_view(
+            app.transcript_view.clone(),
+            transcript_view_incremental,
+            transcript_view_redacted,
+        );
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
         // `--yolo` until its own meta is read back here.
@@ -1894,6 +1922,40 @@ impl App {
         (handled, vec![])
     }
 
+    /// The view is app-wide, so every chat follows it, including tabs that
+    /// opened later. A view's layout failure is flashed once.
+    pub(crate) fn sync_transcript_views(&mut self) {
+        if self.transcript_view.is_none() {
+            return;
+        }
+        let snapshot = self.transcript_view_reader.load();
+        let generation = snapshot.generation;
+        let view_info = self
+            .transcript_view
+            .as_ref()
+            .and_then(|view| snapshot.views.iter().find(|info| &info.name == view));
+        let registered = view_info.is_some();
+        let incremental = view_info.is_some_and(|info| info.incremental);
+        let redacted = view_info.is_some_and(|info| info.redacted);
+        drop(snapshot);
+        let generation_changed = generation != self.transcript_views_generation;
+        if generation_changed {
+            self.transcript_views_generation = generation;
+        }
+        let mut problems = Vec::new();
+        for chat in &mut self.chats {
+            if chat.transcript_view() != self.transcript_view.as_ref() {
+                chat.set_transcript_view(self.transcript_view.clone(), incremental, redacted);
+            } else if generation_changed {
+                chat.sync_transcript_view(incremental, redacted, registered);
+            }
+            problems.extend(chat.take_transcript_problem());
+        }
+        for problem in problems {
+            self.flash(problem);
+        }
+    }
+
     /// The input actions skip the mode check the keys make. The mode decides
     /// what a typed key does, and an action is a plugin asking on purpose: a
     /// vim plugin's `u` runs `undo` from normal mode.
@@ -2870,4 +2932,10 @@ fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
         chat.scroll_to_segment(i);
     }
     chat.set_highlight_segment(idx);
+}
+
+/// The view `ui.transcript_view` names, or none for the full transcript.
+fn configured_transcript_view(ui: &UiConfig) -> Option<Arc<str>> {
+    let configured = ui.transcript_view.trim();
+    (!configured.is_empty() && configured != TRANSCRIPT_VIEW_OFF_ARG).then(|| Arc::from(configured))
 }

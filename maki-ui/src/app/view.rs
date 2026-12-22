@@ -103,6 +103,7 @@ impl App {
     /// or a window on it would jump to the middle of the screen the moment it
     /// started reading keys.
     pub fn view(&mut self, frame: &mut Frame) -> Option<Position> {
+        self.sync_transcript_views();
         let layout = self.compute_layout(frame.area());
         let render_chat = self.active_chat;
         let owner = self.keyboard_owner();

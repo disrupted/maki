@@ -74,6 +74,18 @@ Leave `maki.api.register_options` to bundled plugins: maki rejects a
 `plugins.<name>` table for a plugin it does not ship, and startup fails. Keep
 settings in a local table, or export a `setup(opts)` function `init.lua` calls.
 
+## Transcript views
+
+`maki.api.register_transcript_view` lets a plugin choose how the chat groups
+rows and what a collapsed group shows. The TUI keeps scrolling, search,
+expansion, selection and streaming. A view is a `layout` function that returns
+`message` and `group` items, and the host draws them. Select a view by setting
+`ui.transcript_view` to its full registered name. An empty value or `none`
+shows every row.
+
+The standalone `maki-compact` plugin registers `maki-compact.compact` with
+this same public API.
+
 ## Permissions and plugin.toml
 
 Sensitive APIs are gated per plugin file, and a plugin without a

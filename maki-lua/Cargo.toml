@@ -88,5 +88,9 @@ tokio = { workspace = true, features = ["test-util"] }
 name = "luau_perf"
 harness = false
 
+[[bench]]
+name = "transcript_views"
+harness = false
+
 [lints]
 workspace = true
