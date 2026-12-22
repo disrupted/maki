@@ -2068,8 +2068,8 @@ impl MessagesPanel {
         let start = if full {
             0
         } else {
-            match dirty.or(appended.then_some(covered)) {
-                Some(dirty) => self.view_state.suffix_start(dirty),
+            match dirty.into_iter().chain(appended.then_some(covered)).min() {
+                Some(first) => self.view_state.suffix_start(first),
                 None => {
                     self.rebuild_full_rows();
                     return;

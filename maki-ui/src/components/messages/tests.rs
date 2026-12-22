@@ -4106,6 +4106,23 @@ maki.api.register_transcript_view({
     }
 
     #[test]
+    fn a_message_before_an_updated_row_is_part_of_the_suffix() {
+        let (handle, probe) = maki_lua::test_support::probed_event_handle();
+        let mut panel = MessagesPanel::new(UiConfig::default(), handle);
+        panel.set_view(Some(Arc::from(VIEW)), true, false);
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 1)));
+        apply(&mut panel, vec![group_item("run:1", 1, 1)], 0);
+
+        panel.progress_update(SECOND_MESSAGE.into());
+        panel.tool_start(start("t2", BASH_TOOL_NAME));
+        panel.tool_done(done("t2"));
+        render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        assert_eq!(probe.try_recv_layout(), Some((1, 3)));
+    }
+
+    #[test]
     fn a_non_incremental_view_requests_full_rows_on_append() {
         let (handle, probe) = maki_lua::test_support::probed_event_handle();
         let mut panel = MessagesPanel::new(UiConfig::default(), handle);
