@@ -1462,6 +1462,7 @@ impl MessagesPanel {
     /// so a [`ScrollPos`] still points at the same text after the flush.
     fn rebuild_live_segments(&mut self, width: u16) {
         self.live_start = self.cache.len();
+        self.push_uncovered_messages();
         if !self.streaming_thinking.is_empty() && self.live_thinking_rows_shown() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
@@ -1481,6 +1482,22 @@ impl MessagesPanel {
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.render_lines(width).to_vec();
             self.push_live_segment(lines, false);
+        }
+    }
+
+    /// Flushed text has left the stream but waits for the view's reply, so it
+    /// would vanish until then. Tools and thoughts wait, as the view may fold them.
+    fn push_uncovered_messages(&mut self) {
+        if self.view_state.items.is_empty() {
+            return;
+        }
+        for i in self.view_state.covered()..self.messages.len() {
+            if !matches!(
+                self.messages[i].role,
+                DisplayRole::Tool(_) | DisplayRole::Thinking
+            ) {
+                self.push_message_segment(i);
+            }
         }
     }
 
