@@ -85,9 +85,6 @@ pub(super) struct Segment {
     /// Set on a view summary: the group key this row stands in for, which is
     /// its first message index.
     pub group: Option<usize>,
-    /// A view summary, collapsed or still live. It takes the tool row
-    /// background even before it has a group key.
-    pub summary: bool,
     /// What a click can expand. On thinking, `output` means it is drawn
     /// collapsed: the click answers what the reader sees, not the config.
     pub truncation: SectionFlags,
@@ -145,7 +142,6 @@ impl Segment {
         Self {
             lines,
             group,
-            summary: true,
             gutter: Some(gutter),
             gutter_spins,
             ..Self::default()
