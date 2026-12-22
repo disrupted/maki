@@ -4123,6 +4123,34 @@ maki.api.register_transcript_view({
     }
 
     #[test]
+    fn a_summary_has_no_tool_background() {
+        const THEME: &str = r##"
+[palette]
+tool_surface = "#112233"
+[ui]
+tool_bg = { bg = "tool_surface" }
+"##;
+        const TOOL_BG: Color = Color::Rgb(0x11, 0x22, 0x33);
+        crate::theme::set(Theme::from_toml(THEME).unwrap());
+        let mut panel = view_panel();
+        user_and_tool(&mut panel);
+        let bg_at_end = |panel: &mut MessagesPanel, needle: &str| {
+            let terminal = render(panel, VIEW_WIDTH, VIEW_HEIGHT);
+            let row = row_of(&terminal, needle);
+            let buf = terminal.backend().buffer();
+            buf.cell((VIEW_WIDTH - 2, row)).unwrap().bg
+        };
+        assert_eq!(bg_at_end(&mut panel, BASH_TOOL_NAME), TOOL_BG);
+
+        apply(
+            &mut panel,
+            vec![message_item(1), group_item("run:2", 2, 2)],
+            0,
+        );
+        assert_ne!(bg_at_end(&mut panel, SUMMARY), TOOL_BG);
+    }
+
+    #[test]
     fn flushed_text_stays_on_screen_until_the_layout_arrives() {
         let mut panel = view_panel();
         panel.push(DisplayMessage::new(

@@ -1401,7 +1401,7 @@ impl MessagesPanel {
                 break;
             }
             let highlight = self.highlight_segment == Some(i);
-            let style = if seg.tool_id.is_some() || seg.summary {
+            let style = if seg.tool_id.is_some() {
                 Some(theme::current().tool_bg)
             } else if seg.msg_index.is_some_and(|idx| {
                 self.messages
