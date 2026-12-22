@@ -17,7 +17,8 @@ use crate::components::{
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
-use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
+use maki_agent::diff::{DiffLine, compute_hunks};
+use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry, relative_path};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
@@ -1028,6 +1029,18 @@ fn build_loaded_tool(
     result_text: Option<&str>,
     tool_output_lines: &ToolOutputLines,
 ) -> (String, usize, Option<Arc<ToolOutput>>, Option<String>) {
+    // `restore_item_for` skips diffs, so no plugin header replaces this one.
+    if let Some(ToolOutput::Diff {
+        path,
+        before,
+        after,
+        ..
+    }) = reconstructed.as_deref()
+    {
+        let header = relative_path(path);
+        let annotation = Some(diff_stat(before, after));
+        return (header, 0, reconstructed, annotation);
+    }
     match reconstructed {
         Some(output) => {
             let annotation = output.annotation();
@@ -1051,6 +1064,18 @@ fn build_loaded_tool(
             )
         }
     }
+}
+
+fn diff_stat(before: &str, after: &str) -> String {
+    let (mut added, mut removed) = (0, 0);
+    for line in compute_hunks(before, after).iter().flat_map(|h| &h.lines) {
+        match line {
+            DiffLine::Added(_) => added += 1,
+            DiffLine::Removed(_) => removed += 1,
+            DiffLine::Unchanged(_) => {}
+        }
+    }
+    format!("+{added} -{removed}")
 }
 
 /// Images the user attached. A tool result also rides in a user message, and
@@ -1480,6 +1505,23 @@ mod tests {
         assert!(matches!(display[2].role, DisplayRole::Tool(_)));
         assert_eq!(display[3].role, DisplayRole::Assistant);
         assert_eq!(display[3].text, "Done!");
+    }
+
+    #[test]
+    fn a_restored_edit_names_its_file_and_change() {
+        let output = ToolOutput::Diff {
+            path: "/src/main.rs".into(),
+            before: "a\nb\nc\n".into(),
+            after: "a\nx\ny\nc\n".into(),
+            summary: "edited /src/main.rs".into(),
+        };
+        let input =
+            serde_json::json!({"path": "/src/main.rs", "old_string": "b", "new_string": "x\ny"});
+        let msgs = tool_use_pair("edit", input, "ok", false);
+        let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
+        let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
+        assert_eq!(display[0].text, "/src/main.rs");
+        assert_eq!(display[0].annotation.as_deref(), Some("+2 -1"));
     }
 
     #[test]

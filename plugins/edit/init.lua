@@ -170,11 +170,12 @@ local function apply_highlights(view, fmt, jobs, ext)
 end
 
 -- Mirrors the standalone Rust diff render (code_view.rs): numbered gutter
--- on removed lines, blank gutter + `+` on added lines, and no truncation
--- ever, a diff is exactly the change and hiding part of it lies.
-local function diff_view(blocks, path)
+-- on removed lines, blank gutter + `+` on added lines.
+local function diff_view(blocks, path, ctx)
   local buf = maki.ui.buf()
-  local view = ToolView.new(buf, { max_lines = math.huge, keep = "head" })
+  local view_opts = edit_view_opts(ctx)
+  view_opts.max_expand_lines = math.huge
+  local view = ToolView.new(buf, view_opts)
   resolve_block_nrs(blocks, path)
   local w = gutter_width(blocks)
   local fmt = w > 0 and ("%" .. w .. "s ") or nil
@@ -195,6 +196,9 @@ local function diff_view(blocks, path)
   if #jobs > 0 and ext then
     apply_highlights(view, fmt, jobs, ext)
   end
+  buf:on("click", function()
+    view:toggle()
+  end)
   return buf
 end
 
@@ -203,7 +207,7 @@ local function diff_restore(blocks_from)
     if is_error then
       return ToolView.restore(output, edit_view_opts(ctx))
     end
-    return diff_view(blocks_from(input), input.path)
+    return diff_view(blocks_from(input), input.path, ctx)
   end
 end
 
